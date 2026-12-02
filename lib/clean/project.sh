@@ -689,6 +689,7 @@ _purge_open_listing() {
         return 0
     fi
     _PURGE_SINK_LISTING=""
+    _PURGE_SINK_LISTING_SECOND=""
     probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 2
     local error_file="" returned_second
     # Removed below on every path; the temp root prunes it if Mole dies first.
@@ -765,8 +766,14 @@ purge_node_modules_is_protected() {
     done
     [[ -n "$marker" ]] || return 0
     probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 2
+    # Finder view metadata and the tool caches kept at the top of node_modules
+    # are not package edits: .cache, Vite's cacheDir .vite (vitest keeps its
+    # results there), Vite's bundled configs in .vite-temp, and vitest's module
+    # cache .vitest-cache. Running the tests once must not keep the folder.
     evidence=$(run_with_timeout "$probe_timeout" /usr/bin/find "$path" \
-        -type d -path "$path/.cache" -prune -o -type f -newer "$marker" -print -quit 2> /dev/null) || rc=$?
+        -type d \( -path "$path/.cache" -o -path "$path/.vite" -o -path "$path/.vite-temp" \
+        -o -path "$path/.vitest-cache" \) -prune -o -type f ! -name '.DS_Store' \
+        -newer "$marker" -print -quit 2> /dev/null) || rc=$?
     [[ $rc -le 128 ]] || return "$rc"
     [[ $rc -eq 0 ]] || return 2
     [[ -z "$evidence" ]] || return 0
@@ -818,9 +825,13 @@ purge_artifact_in_use() {
 # it every candidate pays a whole-system lsof. A failed listing leaves the
 # probes to ask live and report for themselves.
 _purge_take_lsof_snapshots() {
-    local deadline="${1:-}" probe_timeout listing
-    probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 0
-    listing=$(cd / && run_with_timeout "$probe_timeout" /usr/sbin/lsof -nP -a -u "$(id -u)" -Fn 2>&1) && _PURGE_OPEN_SNAPSHOT="$listing"
+    local deadline="${1:-}"
+    # Read a fresh listing without borrowing or changing the final guard's cache.
+    local _PURGE_OPEN_LISTING="" _PURGE_SINK_LISTING="" _PURGE_SINK_LISTING_SECOND=""
+    _PURGE_OPEN_SNAPSHOT=""
+    if _purge_open_listing "$deadline"; then
+        _PURGE_OPEN_SNAPSHOT="$_PURGE_OPEN_LISTING"
+    fi
     return 0
 }
 
@@ -831,7 +842,7 @@ _MOLE_PURGE_LAUNCH_AGENTS_DIR=""
 _PURGE_LAUNCH_AGENT_DIRECT_SNAPSHOT=""
 _PURGE_LAUNCH_AGENT_PROJECT_SNAPSHOT=""
 _PURGE_LAUNCH_AGENT_SNAPSHOT_STATE=""
-_PURGE_LAUNCH_AGENT_SNAPSHOT_SECOND=""
+_PURGE_LAUNCH_AGENT_SNAPSHOT_FINGERPRINT=""
 _PURGE_LAUNCH_AGENT_SNAPSHOT_PINNED=false
 
 _purge_canonicalize_existing_path() {
@@ -967,13 +978,37 @@ _purge_extract_launch_agent_paths() {
     ' <<< "$xml_out"
 }
 
+# One stat call over the LaunchAgents folder and every plist in it: device,
+# inode, nanosecond mtime and size, of what each link points to, since the
+# snapshot reads through links (a dotfiles checkout often links its agents). An unchanged answer means the snapshot below
+# still describes the folder, so the review and removal checks, which run per
+# candidate, reread every plist only after something there changed. Fails when
+# stat does, which callers treat as changed.
+_purge_launch_agent_fingerprint() {
+    local launch_agents_dir="${_MOLE_PURGE_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+    if [[ ! -e "$launch_agents_dir" && ! -L "$launch_agents_dir" ]]; then
+        printf 'absent\n'
+        return 0
+    fi
+    local -a plists=()
+    local nullglob_was_set=0
+    shopt -q nullglob && nullglob_was_set=1
+    shopt -s nullglob
+    plists=("$launch_agents_dir"/*.plist)
+    [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
+    "$STAT_BSD" -L -f '%d:%i:%Fm:%z' "$launch_agents_dir" ${plists[@]+"${plists[@]}"} 2> /dev/null
+}
+
 _purge_take_launch_agent_snapshots() {
     local deadline="${1:-}"
     local launch_agents_dir="${_MOLE_PURGE_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
     _PURGE_LAUNCH_AGENT_DIRECT_SNAPSHOT=""
     _PURGE_LAUNCH_AGENT_PROJECT_SNAPSHOT=""
     _PURGE_LAUNCH_AGENT_SNAPSHOT_STATE="ok"
-    _PURGE_LAUNCH_AGENT_SNAPSHOT_SECOND="$SECONDS"
+    # Taken before the plists are read, so an edit during the read changes the
+    # next fingerprint and forces another read.
+    _PURGE_LAUNCH_AGENT_SNAPSHOT_FINGERPRINT=$(_purge_launch_agent_fingerprint) ||
+        _PURGE_LAUNCH_AGENT_SNAPSHOT_FINGERPRINT=""
 
     [[ -e "$launch_agents_dir" ]] || return 0
     if [[ ! -d "$launch_agents_dir" || ! -r "$launch_agents_dir" || ! -x "$launch_agents_dir" ]]; then
@@ -1026,7 +1061,6 @@ _purge_take_launch_agent_snapshots() {
     done
 
     [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
-    _PURGE_LAUNCH_AGENT_SNAPSHOT_SECOND="$SECONDS"
     if [[ "$_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE" == "error" ]]; then
         _PURGE_LAUNCH_AGENT_DIRECT_SNAPSHOT=""
         _PURGE_LAUNCH_AGENT_PROJECT_SNAPSHOT=""
@@ -1049,7 +1083,11 @@ purge_artifact_launch_agent_protected() {
     [[ "$artifact" == /* && ! "$artifact" =~ [[:cntrl:]] ]] || return 2
 
     if [[ "$_PURGE_LAUNCH_AGENT_SNAPSHOT_PINNED" != "true" ]]; then
-        if [[ -z "$_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE" || "$_PURGE_LAUNCH_AGENT_SNAPSHOT_SECOND" != "$SECONDS" ]]; then
+        local fingerprint="" fingerprint_rc=0
+        fingerprint=$(_purge_launch_agent_fingerprint) || fingerprint_rc=$?
+        if [[ "$_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE" != "ok" || $fingerprint_rc -ne 0 ||
+            -z "$_PURGE_LAUNCH_AGENT_SNAPSHOT_FINGERPRINT" ||
+            "$fingerprint" != "$_PURGE_LAUNCH_AGENT_SNAPSHOT_FINGERPRINT" ]]; then
             _purge_take_launch_agent_snapshots "$deadline" || snap_rc=$?
             [[ $snap_rc -le 128 ]] || return "$snap_rc"
         fi
@@ -1194,6 +1232,73 @@ purge_swiftpm_output_is_protected() {
     return "$scratch_rc"
 }
 
+# Lake (Lean 4) clones each dependency into .lake/packages/<name> and builds it
+# into that package's own .lake/build; Mathlib's alone is about 7 GB. Those
+# folders sit three levels below the workspace's .lake/build, so from a root
+# like ~/git-repos the walk's depth limit offers the workspace's build and never
+# reaches its dependencies'. Lists the package builds of the workspace that owns
+# $1 (a .lake/build) in _PURGE_LAKE_PACKAGE_BUILDS: only packages its
+# lake-manifest.json names, in the default packages folder, with no symlinks.
+# The checkouts themselves stay; they are Git repositories Lake would clone
+# again. A workspace under a cloud-synced root lists nothing, since the walk's
+# online-only prune never looked below its depth limit there.
+_PURGE_LAKE_PACKAGE_BUILDS=()
+lake_package_build_dirs() {
+    local build_dir="${1%/}"
+    _PURGE_LAKE_PACKAGE_BUILDS=()
+    [[ "$build_dir" == */.lake/build ]] || return 0
+    local lake_dir="${build_dir%/build}"
+    local project="${lake_dir%/.lake}"
+    local manifest="$project/lake-manifest.json" packages="$lake_dir/packages"
+    [[ -d "$lake_dir" && ! -L "$lake_dir" && -d "$packages" && ! -L "$packages" ]] || return 0
+    [[ -f "$project/lakefile.lean" || -f "$project/lakefile.toml" ]] || return 0
+    [[ -f "$manifest" && ! -L "$manifest" ]] || return 0
+    ! mole_purge_is_cloud_synced_path "$project" || return 0
+
+    local packages_dir="" rc=0
+    packages_dir=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" /usr/bin/plutil \
+        -extract packagesDir raw -expect string -o - "$manifest" 2> /dev/null) || rc=$?
+    [[ $rc -le 128 ]] || return "$rc"
+    [[ $rc -eq 0 && "$packages_dir" == ".lake/packages" ]] || return 0
+
+    # Read each package's name on its own: real manifests hold "subDir": null,
+    # and plutil refuses to turn an array holding null into a property list,
+    # while a single string field still extracts. Stop at the first index that
+    # does not read; 256 is far above any real dependency count. A timeout is
+    # unknown, so the names already read are dropped rather than offered.
+    local index=0 name package listed=$'\n'
+    while [[ $index -lt 256 ]]; do
+        rc=0
+        name=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" /usr/bin/plutil \
+            -extract "packages.$index.name" raw -expect string -o - "$manifest" 2> /dev/null) || rc=$?
+        [[ $rc -le 128 ]] || return "$rc"
+        if mole_rc_timeout "$rc"; then
+            _PURGE_LAKE_PACKAGE_BUILDS=()
+            return 0
+        fi
+        [[ $rc -eq 0 ]] || break
+        index=$((index + 1))
+        [[ -n "$name" && "$name" != "." && "$name" != ".." && "$name" != */* ]] || continue
+        case "$listed" in *$'\n'"$name"$'\n'*) continue ;; esac
+        listed+="$name"$'\n'
+        package="$packages/$name"
+        [[ -d "$package" && ! -L "$package" && -d "$package/.lake" && ! -L "$package/.lake" &&
+            -d "$package/.lake/build" && ! -L "$package/.lake/build" ]] || continue
+        _PURGE_LAKE_PACKAGE_BUILDS+=("$package/.lake/build")
+    done
+}
+
+# A package build within the depth limit is found by the walk too; offer it
+# once. The scan emits from one subshell per walk, so this starts empty there.
+_PURGE_LAKE_EMITTED=$'\n'
+_purge_lake_emit_once() {
+    case "$_PURGE_LAKE_EMITTED" in
+        *$'\n'"$1"$'\n'*) return 0 ;;
+    esac
+    _PURGE_LAKE_EMITTED+="$1"$'\n'
+    printf '%s\n' "$1"
+}
+
 emit_purge_candidate_or_swiftpm_outputs() {
     local item="${1%/}"
     local search_path="$2"
@@ -1204,6 +1309,18 @@ emit_purge_candidate_or_swiftpm_outputs() {
             if [[ -d "$output_dir" && ! -L "$output_dir" ]] && is_safe_project_artifact "$output_dir" "$search_path"; then
                 emit_purge_candidate_or_swiftpm_outputs "$output_dir" "$search_path"
             fi
+        done
+        return 0
+    fi
+    if [[ "$item" == */.lake/build ]]; then
+        _purge_lake_emit_once "$item"
+        local lake_rc=0
+        lake_package_build_dirs "$item" || lake_rc=$?
+        [[ $lake_rc -le 128 ]] || return "$lake_rc"
+        local package_build
+        for package_build in ${_PURGE_LAKE_PACKAGE_BUILDS[@]+"${_PURGE_LAKE_PACKAGE_BUILDS[@]}"}; do
+            is_safe_project_artifact "$package_build" "$search_path" || continue
+            _purge_lake_emit_once "$package_build"
         done
         return 0
     fi
@@ -1795,7 +1912,7 @@ filter_protected_artifacts() {
     local _PURGE_LAUNCH_AGENT_DIRECT_SNAPSHOT=""
     local _PURGE_LAUNCH_AGENT_PROJECT_SNAPSHOT=""
     local _PURGE_LAUNCH_AGENT_SNAPSHOT_STATE=""
-    local _PURGE_LAUNCH_AGENT_SNAPSHOT_SECOND=""
+    local _PURGE_LAUNCH_AGENT_SNAPSHOT_FINGERPRINT=""
     local _PURGE_LAUNCH_AGENT_SNAPSHOT_PINNED=true
     local _la_snap_rc=0
     _purge_take_launch_agent_snapshots "$deadline" || _la_snap_rc=$?
@@ -1973,8 +2090,9 @@ classify_purge_activity() {
 
     local recent_file=""
     local probe_status=0
+    # Ignore Finder view metadata when looking for recent changes inside the artifact.
     recent_file=$(run_with_timeout "$probe_timeout" \
-        find "$path" -type f -mtime "-$age_days" -print -quit 2> /dev/null) || probe_status=$?
+        find "$path" -type f ! -name '.DS_Store' -mtime "-$age_days" -print -quit 2> /dev/null) || probe_status=$?
 
     if [[ $probe_status -ne 0 ]]; then
         debug_log "Purge activity scan failed closed (exit $probe_status): $path"

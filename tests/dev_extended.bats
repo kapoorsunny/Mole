@@ -1762,6 +1762,52 @@ EOF
     [[ "$output" != *"/241.2"* ]]
 }
 
+@test "jetbrains_legacy_plugin_dirs lists pre-2020 plugin folders no installed IDE names" {
+    run env HOME="$BATS_TEST_TMPDIR/home" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+_JETBRAINS_SYSTEM_APP_ROOT="$HOME/SystemApplications"
+support="$HOME/Library/Application Support"
+for d in GoLand2017.3 GoLand2019.1 IdeaIC2017.2 PyCharmCE2019.3 Rider2018.1 GoLand2019.2 PhpStorm2019.3 GoLand2020.1 Unity2019.4 MyTool2018.1 JetBrains/GoLand2025.2 elsewhere/WebStorm2017.2; do
+    mkdir -p "$support/$d/plugin/lib"
+done
+ln -s "$support/elsewhere/WebStorm2017.2" "$support/WebStorm2017.2"
+# An old GoLand naming its folder in Info.plist, and a PhpStorm naming it in
+# product-info.json in other case, which APFS treats as the same folder.
+old="$HOME/Applications/GoLand 2019.2.app/Contents"
+mkdir -p "$old/bin"
+: > "$old/bin/idea.properties"
+old_plist='<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>JVMOptions</key><dict><key>Properties</key><dict><key>idea.paths.selector</key><string>GoLand2019.2</string></dict></dict></dict></plist>'
+printf '%s\n' "$old_plist" > "$old/Info.plist"
+mkdir -p "$HOME/SystemApplications/PhpStorm.app/Contents/Resources"
+printf '{"dataDirectoryName":"phpstorm2019.3"}\n' > "$HOME/SystemApplications/PhpStorm.app/Contents/Resources/product-info.json"
+
+echo "LISTED $(jetbrains_legacy_plugin_dirs "$support" | tr '\n' ' ')"
+
+printf 'not a plist' > "$old/Info.plist"
+rc=0
+out=$(jetbrains_legacy_plugin_dirs "$support") || rc=$?
+echo "UNKNOWN rc=$rc out=[$out]"
+
+printf '%s\n' "$old_plist" > "$old/Info.plist"
+run_with_timeout() {
+    shift
+    [[ "$1" != /usr/libexec/PlistBuddy ]] || return 130
+    "$@"
+}
+rc=0
+out=$(jetbrains_legacy_plugin_dirs "$support") || rc=$?
+echo "SIGNAL rc=$rc out=[$out]"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"LISTED GoLand2017.3 GoLand2019.1 IdeaIC2017.2 PyCharmCE2019.3 Rider2018.1 "$'\n'* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"UNKNOWN rc=1 out=[]"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIGNAL rc=130 out=[]"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_dev_ai_agents keeps newest version and removes older ones by mtime" {
     local claude_root="$HOME/.local/share/claude/versions"
     local cursor_root="$HOME/.local/share/cursor-agent/versions"

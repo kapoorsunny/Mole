@@ -599,6 +599,7 @@ EOF
     mkdir -p "$HOME/bin"
     cat > "$HOME/bin/pnpm" <<'SCRIPT'
 #!/bin/bash
+[[ "${COREPACK_ENABLE_NETWORK:-}" == 0 ]] || exit 44
 case "${1:-}" in
     --version) echo "11.0.0"; exit 0 ;;
     store)
@@ -3558,7 +3559,7 @@ EOF
     # the physical directory the link points at must survive.
     ! grep -q -- " -modcache" "$trace" || return 1
     [[ -d "$module_physical" ]] || return 1
-    grep -qFx "env GOFLAGS=-modcacherw GOCACHE=$build_root go clean -cache" "$trace" || return 1
+    grep -qFx "env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -cache" "$trace" || return 1
     rm -f "$trace" "$module_link"
     rm -rf "$module_physical" "$build_root"
 }
@@ -3621,7 +3622,7 @@ EOF
     }
     [[ -f "$outside_root/victim.txt" ]] || return 1
     # The concurrency-safe build cache is unaffected by the module-root swap.
-    grep -qFx "env GOFLAGS=-modcacherw GOCACHE=$build_root go clean -cache" "$trace" || return 1
+    grep -qFx "env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -cache" "$trace" || return 1
     rm -f "$trace" "$module_root"
     rm -rf "$outside_root" "$build_root"
 }
@@ -3661,6 +3662,52 @@ EOF
     rm -rf "$module_root" "$build_root" "$goenv"
 }
 
+@test "clean_dev_go pins GOTOOLCHAIN for go env and go clean" {
+    # A toolchain line in the caller's go.mod must not make cleanup switch or
+    # download another Go; the local runtime is the only one this row may use.
+    local module_root="$HOME/go-module-toolchain"
+    local build_root="$HOME/go-build-toolchain"
+    local trace="$HOME/go-toolchain.trace"
+    local project="$HOME/go-toolchain-project"
+    mkdir -p "$module_root" "$build_root" "$project"
+    printf 'module example.invalid/toolchain\n\ntoolchain go1.99.0\n' > "$project/go.mod"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        GO_MODULE_ROOT="$module_root" GO_BUILD_ROOT="$build_root" GO_TRACE="$trace" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+cd "$HOME/go-toolchain-project"
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=true
+go() { :; }
+run_with_timeout() {
+    shift
+    if [[ "$1" == "go" && "$2" == "env" ]]; then
+        printf 'ENV=%s\n' "$GOTOOLCHAIN" >> "$GO_TRACE"
+        if [[ "$3" == "GOMODCACHE" ]]; then
+            printf '%s\n' "$GO_MODULE_ROOT"
+        else
+            printf '%s\n' "$GO_BUILD_ROOT"
+        fi
+        return 0
+    fi
+    printf '%s\n' "$*" >> "$GO_TRACE"
+}
+is_path_whitelisted() { return 1; }
+should_protect_path() { return 1; }
+go_cache_process_state() { return 1; }
+note_activity() { :; }
+clean_dev_go
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qFx "ENV=local" "$trace" || { cat "$trace"; return 1; }
+    grep -qF "GOTOOLCHAIN=local" "$trace" || { cat "$trace"; return 1; }
+    rm -f "$trace"
+    rm -rf "$module_root" "$build_root" "$project"
+}
+
 @test "clean_dev_go uses owner dry-run for the same cache roots" {
     local module_root="$HOME/go-module-dry"
     local build_root="$HOME/go-build-dry"
@@ -3697,8 +3744,8 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == *"Go module cache · would clean"* ]] || return 1
     [[ "$output" == *"Go build cache · would clean"* ]] || return 1
-    grep -qFx "env GOFLAGS=-modcacherw GOMODCACHE=$module_root go clean -n -modcache" "$trace" || return 1
-    grep -qFx "env GOFLAGS=-modcacherw GOCACHE=$build_root go clean -n -cache" "$trace" || return 1
+    grep -qFx "env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOMODCACHE=$module_root go clean -n -modcache" "$trace" || return 1
+    grep -qFx "env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -n -cache" "$trace" || return 1
     rm -f "$trace"
     rm -rf "$module_root" "$build_root"
 }
@@ -3739,7 +3786,7 @@ EOF
 
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == *"SKIP=Go module cache|$module_root"* ]] || return 1
-    grep -qFx "env GOFLAGS=-modcacherw GOCACHE=$build_root go clean -cache" "$trace" || return 1
+    grep -qFx "env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -cache" "$trace" || return 1
     [[ "$(cat "$trace")" != *" -modcache"* ]] || return 1
     rm -f "$trace"
     rm -rf "$module_root" "$build_root"
@@ -3860,10 +3907,105 @@ EOF
     [[ "$output" == *"rc=0"* ]] || return 1
     [[ "$output" == *"CANCEL=0"* ]] || return 1
     [[ "$output" == *"Go module cache · stopped (timed out)"* ]] || return 1
-    grep -qFx "env GOFLAGS=-modcacherw GOCACHE=$build_root go clean -cache" "$trace" || return 1
+    grep -qFx "env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -cache" "$trace" || return 1
     grep -qF "Go module cache timed out after" "$HOME/Library/Logs/mole/mole.log" || return 1
     rm -f "$trace"
     rm -rf "$module_root" "$build_root"
+}
+
+@test "clean_dev_go sizes the go clean budget to the cache it measured" {
+    # A 2.86GB module cache needed 31.1s to reset on an Intel Mac, so the flat
+    # 20s budget stopped it halfway on every run. The budget now allows 30MB/s
+    # of the size the row measured first, never under the flat 20s; a dry run
+    # measures nothing and keeps 20s.
+    local module_root="$HOME/go-module-budget"
+    local build_root="$HOME/go-build-budget"
+    local trace="$HOME/go-clean-budget.trace"
+    mkdir -p "$module_root" "$build_root"
+
+    local mode
+    for mode in false true; do
+        rm -f "$trace"
+        run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TEST_DRY_RUN="$mode" \
+            GO_MODULE_ROOT="$module_root" GO_BUILD_ROOT="$build_root" GO_TRACE="$trace" \
+            /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN="$TEST_DRY_RUN"
+MOLE_CURRENT_COMMAND=clean
+go() { :; }
+run_with_timeout() {
+    local budget="$1"
+    shift
+    if [[ "$1" == "go" && "$2" == "env" ]]; then
+        if [[ "$3" == "GOMODCACHE" ]]; then
+            printf '%s\n' "$GO_MODULE_ROOT"
+        else
+            printf '%s\n' "$GO_BUILD_ROOT"
+        fi
+        return 0
+    fi
+    printf '%s %s\n' "$budget" "$*" >> "$GO_TRACE"
+}
+# 2,858,708KB is the module cache that took 31.1s; 4,096KB is a small build cache.
+_owner_cache_size_kb() {
+    case "$1" in
+        "$GO_MODULE_ROOT") printf '2858708\n' ;;
+        *) printf '4096\n' ;;
+    esac
+}
+is_path_whitelisted() { return 1; }
+should_protect_path() { return 1; }
+go_cache_process_state() { return 1; }
+note_activity() { :; }
+clean_dev_go
+EOF
+        [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+        if [[ "$mode" == false ]]; then
+            grep -qFx "94 env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOMODCACHE=$module_root go clean -modcache" "$trace" || { cat "$trace"; return 1; }
+            grep -qFx "20 env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -cache" "$trace" || { cat "$trace"; return 1; }
+        else
+            grep -qFx "20 env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOMODCACHE=$module_root go clean -n -modcache" "$trace" || { cat "$trace"; return 1; }
+            grep -qFx "20 env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -n -cache" "$trace" || { cat "$trace"; return 1; }
+        fi
+    done
+    rm -f "$trace"
+    rm -rf "$module_root" "$build_root"
+}
+
+@test "owner cleanup budget keeps the flat floor for small, unmeasured and fractional cases" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+for size in "" abc 0 614400 614401 2858708 20971520; do
+    printf '%s=%s\n' "${size:-empty}" "$(_owner_clean_budget_sec "$size")"
+done
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'empty=20\nabc=20\n0=20\n614400=20\n614401=21\n2858708=94\n20971520=300' ]] || { echo "$output"; return 1; }
+
+    # An overridden floor below one second still yields whole scaled seconds.
+    run env PROJECT_ROOT="$PROJECT_ROOT" MOLE_TIMEOUT_PKG_CLEANUP_SEC=0.5 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+printf '%s %s\n' "$(_owner_clean_budget_sec "")" "$(_owner_clean_budget_sec 100)"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$output" = "0.5 1" ] || { echo "$output"; return 1; }
+
+    # A malformed override never reaches shell arithmetic; a measured cache
+    # still gets its scaled seconds.
+    run env PROJECT_ROOT="$PROJECT_ROOT" MOLE_TIMEOUT_PKG_CLEANUP_SEC=abc /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+printf '%s\n' "$(_owner_clean_budget_sec 100)"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$output" = "1" ]
 }
 
 @test "clean_dev_go treats an errno-derived go clean exit as a failure, not an interrupt" {
@@ -3914,7 +4056,7 @@ EOF
     [[ "$output" == *"rc=0"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"CANCEL=0"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"Go module cache · stopped (owner cleanup failed)"* ]] || { echo "$output"; return 1; }
-    grep -qFx "env GOFLAGS=-modcacherw GOCACHE=$build_root go clean -cache" "$trace" || return 1
+    grep -qFx "env GOFLAGS=-modcacherw GOTOOLCHAIN=local GOCACHE=$build_root go clean -cache" "$trace" || return 1
     rm -f "$trace"
     rm -rf "$module_root" "$build_root"
 }
@@ -4134,11 +4276,14 @@ EOF
 @test "clean_dev_other_langs keeps the NuGet global packages folder" {
     # ~/.nuget/packages is the restore target itself, the .NET counterpart of
     # ~/.m2/repository, which check_large_file_candidates only reports for review.
+    # NuGet's download caches under ~/.local/share/NuGet are the only NuGet rows.
+    mkdir -p "$HOME/.local/share/NuGet"
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
-safe_clean() { echo "$2|$1"; }
+safe_clean() { echo "${*: -1}|${*:1:$#-1}"; }
+nuget_process_state() { return 1; }
 clean_clang_module_cache() { :; }
 clean_dev_other_langs
 EOF
@@ -4148,8 +4293,119 @@ EOF
         return 1
     }
     [[ "$output" != *".nuget"* ]] || return 1
-    [[ "$output" != *"NuGet"* ]] || return 1
+    [[ "$output" == *"NuGet HTTP cache|"* ]] || { echo "$output"; return 1; }
+    local nuget_lines
+    nuget_lines=$(printf '%s\n' "$output" | grep 'NuGet') || return 1
+    [[ "$nuget_lines" == *"/.local/share/NuGet/"* ]] || return 1
+    [[ "$(printf '%s\n' "$nuget_lines" | grep -vc '^NuGet [A-Za-z]* cache|')" == 0 ]] || { echo "$output"; return 1; }
     [[ "$output" == *"Zig cache"* ]]
+}
+
+@test "clean_nuget_http_cache clears NuGet's download caches only while no .NET process runs" {
+    run env HOME="$BATS_TEST_TMPDIR/home" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+load_mole_whitelist "$HOME"
+DRY_RUN=false
+export DRY_RUN
+mole_pgrep_any() { echo "PROBE $*"; return 1; }
+nuget_process_state || true
+nuget="$HOME/.local/share/NuGet"
+seed() {
+    mkdir -p "$nuget/http-cache/0f1e2d" "$nuget/plugin-cache" "$nuget/v3-cache/0a" "$nuget/plugins-cache" \
+        "$nuget/Migrations" "$HOME/.nuget/packages/newtonsoft.json/13.0.3" "$HOME/.nuget/NuGet"
+    printf 'p' > "$nuget/http-cache/0f1e2d/newtonsoft.json.13.0.3.nupkg.dat"
+    printf 'c' > "$nuget/plugin-cache/claims.dat"
+    printf 'o' > "$nuget/v3-cache/0a/old.dat"
+    printf 'o' > "$nuget/plugins-cache/old.dat"
+    printf '1' > "$nuget/Migrations/1"
+    printf 'n' > "$HOME/.nuget/packages/newtonsoft.json/13.0.3/newtonsoft.json.nuspec"
+    printf '<configuration/>' > "$HOME/.nuget/NuGet/NuGet.Config"
+}
+report() {
+    local p
+    for p in "$nuget/http-cache/0f1e2d" "$nuget/plugin-cache/claims.dat" "$nuget/v3-cache" "$nuget/plugins-cache" \
+        "$nuget/Migrations/1" "$nuget/http-cache" "$nuget/plugin-cache" \
+        "$HOME/.nuget/packages/newtonsoft.json/13.0.3/newtonsoft.json.nuspec" "$HOME/.nuget/NuGet/NuGet.Config"; do
+        if [[ -e "$p" ]]; then printf ' kept'; else printf ' gone'; fi
+    done
+}
+nuget_process_state() { return "$OWNER_STATE"; }
+for OWNER_STATE in 0 1 2; do
+    seed
+    out=$(clean_nuget_http_cache 2>&1) || { echo "RC:$OWNER_STATE:$?"; exit 1; }
+    unknown=$(printf '%s\n' "$out" | grep -c 'stopped (process state unknown)' || true)
+    echo "STATE=$OWNER_STATE$(report) UNKNOWN=$unknown"
+done
+# A linked NuGet folder is never followed.
+seed
+mv "$nuget" "$HOME/elsewhere-nuget"
+ln -s "$HOME/elsewhere-nuget" "$nuget"
+OWNER_STATE=1
+clean_nuget_http_cache > /dev/null 2>&1 || { echo "RC:linked:$?"; exit 1; }
+nuget="$HOME/elsewhere-nuget"
+echo "LINKED$(report)"
+rm "$HOME/.local/share/NuGet"
+# Nor is a linked ~/.local or ~/.local/share, which the shared sink follows.
+mv "$HOME/.local" "$HOME/elsewhere-local"
+ln -s "$HOME/elsewhere-local" "$HOME/.local"
+nuget="$HOME/elsewhere-local/share/NuGet"
+seed
+clean_nuget_http_cache > /dev/null 2>&1 || { echo "RC:linked-local:$?"; exit 1; }
+echo "LINKED_LOCAL$(report)"
+rm "$HOME/.local"
+mv "$HOME/elsewhere-local" "$HOME/.local"
+mv "$HOME/.local/share" "$HOME/elsewhere-share"
+ln -s "$HOME/elsewhere-share" "$HOME/.local/share"
+nuget="$HOME/elsewhere-share/NuGet"
+seed
+clean_nuget_http_cache > /dev/null 2>&1 || { echo "RC:linked-share:$?"; exit 1; }
+echo "LINKED_SHARE$(report)"
+rm "$HOME/.local/share"
+mv "$HOME/elsewhere-share" "$HOME/.local/share"
+# Nor is a linked cache directory itself (http-cache/plugin-cache/v3-cache/plugins-cache).
+nuget="$HOME/.local/share/NuGet"
+seed
+mkdir -p "$HOME/elsewhere-caches"
+for cache_dir in http-cache plugin-cache v3-cache plugins-cache; do
+    mv "$nuget/$cache_dir" "$HOME/elsewhere-caches/$cache_dir"
+    ln -s "$HOME/elsewhere-caches/$cache_dir" "$nuget/$cache_dir"
+done
+clean_nuget_http_cache > /dev/null 2>&1 || { echo "RC:linked-caches:$?"; exit 1; }
+for cache_dir in http-cache plugin-cache v3-cache plugins-cache; do
+    [[ -L "$nuget/$cache_dir" ]] || { echo "UNLINKED:$cache_dir"; exit 1; }
+done
+nuget="$HOME/elsewhere-caches"
+echo "LINKED_CACHES$(report)"
+for cache_dir in http-cache plugin-cache v3-cache plugins-cache; do
+    rm "$HOME/.local/share/NuGet/$cache_dir"
+    mv "$HOME/elsewhere-caches/$cache_dir" "$HOME/.local/share/NuGet/$cache_dir"
+done
+# A signal in the first row stops the second row and the later languages.
+_dev_safe_clean_owner_absent_cache() { echo "ROW ${*: -1}"; return 130; }
+safe_clean() { echo "SAFE ${*: -1}"; }
+clean_dart_analysis_cache() { :; }
+clean_clang_module_cache() { :; }
+rc=0
+clean_dev_other_langs || rc=$?
+echo "LANGS rc=$rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"PROBE -x dotnet -x msbuild -x mono"* ]] || { echo "$output"; return 1; }
+    # Order: http-cache entry, plugin-cache entry, v3-cache, plugins-cache,
+    # Migrations marker, the two current cache roots, ~/.nuget packages, config.
+    [[ "$output" == *"STATE=0 kept kept kept kept kept kept kept kept kept UNKNOWN=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"STATE=1 gone gone gone gone kept kept kept kept kept UNKNOWN=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"STATE=2 kept kept kept kept kept kept kept kept kept UNKNOWN=2"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED kept kept kept kept kept kept kept kept kept"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED_LOCAL kept kept kept kept kept kept kept kept kept"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED_SHARE kept kept kept kept kept kept kept kept kept"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED_CACHES kept kept kept kept gone kept kept kept kept"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *$'SAFE PHP Composer cache\nROW NuGet HTTP cache\nLANGS rc=130'* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"ROW NuGet plugins cache"* && "$output" != *"SAFE Bazel cache"* ]] || { echo "$output"; return 1; }
 }
 
 @test "clean_project_caches cleans flutter .dart_tool and build directories" {
@@ -5612,6 +5868,207 @@ echo CONDA_ROOT_GUARD_OK
 EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == *CONDA_ROOT_GUARD_OK* ]] || return 1
+}
+
+@test "micromamba owner cleanup validates every package cache root it reports" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+run_with_timeout() { shift; "$@"; }
+note_activity() { :; }
+micromamba_process_state() { return 1; }
+base="$HOME/mamba-roots"
+mkdir -p "$base/bin" "$base/first-cache" "$base/kept"
+ln -s "$base/kept" "$base/alias"
+export MAMBA_EXE="$base/bin/micromamba" MAMBA_TEST_BASE="$base"
+cat > "$MAMBA_EXE" <<'STUB'
+#!/bin/bash
+b="$MAMBA_TEST_BASE"
+case "$*" in
+    'info --json')
+        case "$PROBE_MODE" in
+            failed) exit 1 ;;
+            timeout) exit 124 ;;
+            signal) exit 130 ;;
+            malformed) echo '{' ;;
+            missing) echo '{}' ;;
+            empty) echo '{"package cache":[]}' ;;
+            itemtype) printf '{"package cache":["%s/first-cache",1]}\n' "$b" ;;
+            newline) printf '{"package cache":["%s/first-cache\\n"]}\n' "$b" ;;
+            wrongtype) printf '{"package cache":"%s/first-cache"}\n' "$b" ;;
+            relative) printf '{"package cache":["%s/first-cache","relative"]}\n' "$b" ;;
+            absent) printf '{"package cache":["%s/never-made","%s/also-never"]}\n' "$b" "$b" ;;
+            linked) printf '{"package cache":["%s/first-cache","%s/alias"]}\n' "$b" "$b" ;;
+            state) printf '{"package cache":["%s/first-cache","%s/.prometheus/data"]}\n' "$b" "$HOME" ;;
+            single) printf '{"package cache":["%s/first-cache"]}\n' "$b" ;;
+            *) printf '{"micromamba version":"2.9.0","package cache":["%s/never-made","%s/first-cache"]}\n' "$b" "$b" ;;
+        esac ;;
+    'clean --yes --index-cache --tarballs') echo owner >> "$b/owner.trace" ;;
+    *) echo "unexpected: $*" >> "$b/owner.trace" ;;
+esac
+STUB
+chmod +x "$MAMBA_EXE"
+for DRY_RUN in false true; do
+    for PROBE_MODE in protected child linked state failed timeout signal malformed missing empty itemtype newline wrongtype relative absent single known; do
+        export PROBE_MODE
+        WHITELIST_PATTERNS=()
+        # The listed cache that does not exist yet is protected here: the
+        # command would still clean (and create) it.
+        [[ "$PROBE_MODE" != protected ]] || WHITELIST_PATTERNS=("$base/never-made")
+        [[ "$PROBE_MODE" != child ]] || WHITELIST_PATTERNS=("$base/first-cache/keep")
+        [[ "$PROBE_MODE" != linked ]] || WHITELIST_PATTERNS=("$base/kept")
+        : > "$base/owner.trace"
+        rc=0
+        out=$(clean_micromamba_caches) || rc=$?
+        if [[ "$PROBE_MODE" == protected ]]; then
+            if [[ "$DRY_RUN" == true ]]; then
+                [[ "$out" == *"micromamba index/tarball caches · would skip (whitelist)"* ]] || { echo "ROW:$out"; exit 1; }
+            else
+                [[ "$out" == *"micromamba index/tarball caches · skipped (whitelist)"* ]] || { echo "ROW:$out"; exit 1; }
+            fi
+        fi
+        if [[ "$PROBE_MODE" == signal ]]; then
+            [[ "$rc" == 130 ]] || { echo "RC:$PROBE_MODE:$rc"; exit 1; }
+        else
+            [[ "$rc" == 0 ]] || { echo "RC:$PROBE_MODE:$rc"; exit 1; }
+        fi
+        if [[ ( "$PROBE_MODE" == known || "$PROBE_MODE" == single ) && "$DRY_RUN" == false ]]; then
+            [[ "$(cat "$base/owner.trace")" == owner ]] || { echo "MISSING:$PROBE_MODE"; exit 1; }
+        else
+            [[ ! -s "$base/owner.trace" ]] || { echo "UNEXPECTED:$PROBE_MODE:$DRY_RUN"; exit 1; }
+        fi
+    done
+done
+echo MICROMAMBA_ROOT_GUARD_OK
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *MICROMAMBA_ROOT_GUARD_OK* ]] || return 1
+}
+
+@test "micromamba is found through MAMBA_EXE, PATH and its default install folders" {
+    run env HOME="$HOME/mamba-find" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+make_bin() {
+    mkdir -p "${1%/*}"
+    printf '#!/bin/bash\n' > "$1"
+    chmod +x "$1"
+}
+found() { _micromamba_binary || echo none; }
+unset MAMBA_EXE
+echo "empty=$(found)"
+make_bin "$HOME/micromamba/bin/micromamba"
+echo "root=$(found)"
+make_bin "$HOME/.local/bin/micromamba"
+echo "local=$(found)"
+make_bin "$HOME/path-bin/micromamba"
+PATH="$HOME/path-bin:$PATH"
+echo "path=$(found)"
+make_bin "$HOME/exe/micromamba"
+MAMBA_EXE="$HOME/exe/micromamba"
+echo "exe=$(found)"
+MAMBA_EXE="micromamba"
+echo "relative_exe=$(found)"
+printf 'not a program\n' > "$HOME/exe/plain"
+MAMBA_EXE="$HOME/exe/plain"
+echo "plain_exe=$(found)"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local h="$HOME/mamba-find"
+    [[ "$output" == *"empty=none"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"root=$h/micromamba/bin/micromamba"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"local=$h/.local/bin/micromamba"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"path=$h/path-bin/micromamba"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"exe=$h/exe/micromamba"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"relative_exe=$h/path-bin/micromamba"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"plain_exe=$h/path-bin/micromamba"* ]] || { echo "$output"; return 1; }
+}
+
+@test "micromamba cleanup waits for a running micromamba and rechecks it at the command" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+run_with_timeout() { shift; "$@"; }
+note_activity() { :; }
+defer_cleanup_family() { echo "DEFER:$1"; }
+base="$HOME/mamba-guard"
+mkdir -p "$base/bin" "$base/pkgs"
+export MAMBA_EXE="$base/bin/micromamba" MAMBA_TEST_BASE="$base"
+cat > "$MAMBA_EXE" <<'STUB'
+#!/bin/bash
+case "$*" in
+    'info --json') printf '{"package cache":["%s/pkgs"]}\n' "$MAMBA_TEST_BASE" ;;
+    'clean --yes --index-cache --tarballs') echo owner >> "$MAMBA_TEST_BASE/owner.trace" ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$MAMBA_EXE"
+# One state per line: the first answers the pre-check, the second the
+# recheck at the command boundary.
+micromamba_process_state() {
+    local state
+    state=$(/usr/bin/head -n 1 "$base/states")
+    /usr/bin/sed -i '' 1d "$base/states"
+    return "$state"
+}
+run_case() {
+    local name="$1" states="$2"
+    printf '%s\n' $states > "$base/states"
+    : > "$base/owner.trace"
+    echo "== $name"
+    clean_micromamba_caches
+    echo "owner=$(/usr/bin/wc -l < "$base/owner.trace" | /usr/bin/tr -d ' ')"
+}
+DRY_RUN=false
+run_case running "0"
+run_case unknown "2"
+run_case started "1 0"
+run_case idle "1 1"
+DRY_RUN=true
+run_case dryrun "1"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local block
+    block=$(printf '%s\n' "$output" | sed -n '/^== running$/,/^owner=/p')
+    [[ "$block" == *"DEFER:micromamba"* && "$block" == *"owner=0"* ]] || { echo "$output"; return 1; }
+    block=$(printf '%s\n' "$output" | sed -n '/^== unknown$/,/^owner=/p')
+    [[ "$block" == *"micromamba index/tarball caches · stopped (process state unknown)"* && "$block" == *"owner=0"* ]] || { echo "$output"; return 1; }
+    block=$(printf '%s\n' "$output" | sed -n '/^== started$/,/^owner=/p')
+    [[ "$block" == *"owner=0"* && "$block" != *"micromamba index/tarball caches"* ]] || { echo "$output"; return 1; }
+    block=$(printf '%s\n' "$output" | sed -n '/^== idle$/,/^owner=/p')
+    [[ "$block" == *"micromamba index/tarball caches"* && "$block" == *"owner=1"* ]] || { echo "$output"; return 1; }
+    block=$(printf '%s\n' "$output" | sed -n '/^== dryrun$/,/^owner=/p')
+    [[ "$block" == *"micromamba index/tarball caches · would clean"* && "$block" == *"owner=0"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_dev_python stops before micromamba when conda is interrupted" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+pip3() { return 1; }
+run_with_timeout() { shift; "$@"; }
+safe_clean() { :; }
+clean_uv_cache() { :; }
+clean_pyinstaller_bincache() { :; }
+clean_micromamba_caches() { echo MICROMAMBA_RAN; }
+for conda_rc in 130 0; do
+    clean_conda_metadata_caches() { return "$conda_rc"; }
+    rc=0
+    clean_dev_python || rc=$?
+    echo "conda=$conda_rc rc=$rc"
+done
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'conda=130 rc=130\nMICROMAMBA_RAN\nconda=0 rc=0' ]] || { echo "$output"; return 1; }
 }
 
 @test "owner cache rows show and count only the bytes their command removed" {

@@ -265,6 +265,85 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "purge node_modules ignores Finder metadata as a package edit (#2157)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_artifact_in_use() { return 1; }
+purge_node_project_running() { return 1; }
+
+project="$HOME/www/finder-metadata"
+artifact="$project/node_modules"
+mkdir -p "$artifact/pkg"
+git init -q "$project"
+touch "$project/package.json" "$project/package-lock.json"
+touch -t 202001010000 "$artifact/pkg/index.js" "$artifact/pkg/.DS_Store"
+touch -t 202001020000 "$artifact/.package-lock.json"
+
+report_protection() {
+    local rc=0
+    is_protected_purge_artifact "$artifact" || rc=$?
+    printf '%s=%s\n' "$1" "$rc"
+}
+
+report_protection baseline
+touch "$artifact/pkg/.DS_Store"
+report_protection finder-only
+touch "$artifact/pkg/index.js"
+report_protection package-edit
+touch -t 202001010000 "$artifact/pkg/index.js"
+git -C "$project" add -f -- node_modules/pkg/.DS_Store
+report_protection tracked-finder-file
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'baseline=1\nfinder-only=1\npackage-edit=0\ntracked-finder-file=0' ]] || { echo "$output"; return 1; }
+}
+
+@test "purge node_modules ignores Vite and vitest caches as package edits" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_artifact_in_use() { return 1; }
+purge_node_project_running() { return 1; }
+
+project="$HOME/www/vitest-project"
+artifact="$project/node_modules"
+mkdir -p "$artifact/example"
+touch "$project/package.json" "$project/package-lock.json"
+touch -t 202001010000 "$artifact/example/index.js"
+touch -t 202001020000 "$artifact/.package-lock.json"
+
+report_protection() {
+    local rc=0
+    is_protected_purge_artifact "$artifact" || rc=$?
+    printf '%s=%s\n' "$1" "$rc"
+}
+fresh() { mkdir -p "$(dirname "$1")" && touch "$1"; }
+old() { touch -t 202001010000 "$1"; }
+
+report_protection baseline
+# What `vitest run` leaves behind with Vite 8 and vitest 5 defaults.
+fresh "$artifact/.vite/deps/_metadata.json"
+fresh "$artifact/.vite/vitest/da39a3ee5e6b4b0d3255bfef95601890afd80709/results.json"
+fresh "$artifact/.vite-temp/vite.config.ts.timestamp-1764600000000.mjs"
+fresh "$artifact/.vitest-cache/CACHEDIR.TAG"
+fresh "$artifact/.vitest-cache/2f3d4cc4495037a372de305eb40ef11d745f00f7"
+report_protection vite-caches
+fresh "$artifact/example/.vite/deps/chunk.js"
+report_protection nested-vite-dir
+old "$artifact/example/.vite/deps/chunk.js"
+fresh "$artifact/.vite-extra/patched.js"
+report_protection look-alike-name
+old "$artifact/.vite-extra/patched.js"
+touch "$artifact/example/index.js"
+report_protection package-edit
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'baseline=1\nvite-caches=1\nnested-vite-dir=0\nlook-alike-name=0\npackage-edit=0' ]] || { echo "$output"; return 1; }
+}
+
 @test "mole_purge_is_cloud_synced_path matches only exact cloud roots and descendants" {
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -1842,6 +1921,33 @@ is_recently_modified "$HOME/www/active-project/node_modules"
 EOF
 
 	[ "$status" -eq 0 ]
+}
+
+@test "purge activity ignores contained Finder metadata timestamps (#2157)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+artifact="$HOME/www/finder-activity/target"
+mkdir -p "$artifact/debug"
+touch -t 202001010000 "$artifact/debug/.DS_Store" "$artifact/debug/.DS_Store.backup" "$artifact"
+
+report_activity() {
+    classify_purge_activity "$artifact"
+    printf '%s=%s\n' "$1" "$_PURGE_ACTIVITY_STATE"
+}
+
+report_activity baseline
+touch "$artifact/debug/.DS_Store"
+report_activity finder-only
+touch "$artifact/debug/.DS_Store.backup"
+report_activity other-file
+touch -t 202001010000 "$artifact/debug/.DS_Store.backup"
+touch "$artifact"
+report_activity directory
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'baseline=old\nfinder-only=old\nother-file=recent\ndirectory=recent' ]] || { echo "$output"; return 1; }
 }
 
 @test "is_recently_modified: marks old projects correctly" {
@@ -5861,6 +5967,103 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "purge offers the Lake package builds its manifest names below the depth limit, once each" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_node_project_running() { return 1; }
+purge_artifact_in_use() { return 1; }
+
+root="$HOME/git-repos"
+manifest() {
+    printf '{"version": "1.3.0",\n "packagesDir": "%s",\n "packages":\n [{"type": "git", "subDir": null, "name": "mathlib", "meta": {"name": "nested-only"}},\n  {"type": "git", "subDir": null, "name": "batteries"},\n  {"type": "git", "name": "linked"}],\n "name": "Workspace"}\n' "$1"
+}
+# Lake's layout: the workspace builds into .lake/build and clones each
+# dependency into .lake/packages/<name>, a Git checkout that ignores its own
+# .lake/build.
+lake_workspace() {
+    local project="$1" package
+    mkdir -p "$project/.lake/build/lib" "$project/.lake/config"
+    touch "$project/lakefile.toml" "$project/.lake/build/lib/Workspace.olean"
+    manifest .lake/packages > "$project/lake-manifest.json"
+    for package in mathlib batteries stray Workspace nested-only; do
+        mkdir -p "$project/.lake/packages/$package/.lake/build/lib"
+        touch "$project/.lake/packages/$package/lakefile.lean" "$project/.lake/packages/$package/.lake/build/lib/$package.olean"
+        git init -q "$project/.lake/packages/$package"
+        printf '/.lake\n' > "$project/.lake/packages/$package/.gitignore"
+    done
+}
+deep="$root/github.com/org/deep" # package builds 8 levels below the root
+lake_workspace "$deep"
+# Inside the root, so only the symlink check keeps it out.
+mkdir -p "$root/linked-target" "$deep/.lake/packages/linked/.lake"
+ln -s "$root/linked-target" "$deep/.lake/packages/linked/.lake/build"
+compact="$root/github.com/org/compact" # compact JSON with no spaces around colons
+mkdir -p "$compact/.lake/build/lib" "$compact/.lake/packages/aesop/.lake/build/lib"
+touch "$compact/lakefile.lean" "$compact/.lake/build/lib/Compact.olean" "$compact/.lake/packages/aesop/.lake/build/lib/aesop.olean"
+printf '{"version":"1.3.0","packagesDir":".lake/packages","packages":[{"type":"git","name":"aesop"}],"name":"Compact"}\n' > "$compact/lake-manifest.json"
+shallow="$root/shallow" # package builds 5 levels below, which the walk reaches too
+lake_workspace "$shallow"
+not_lake="$root/github.com/org/not-lake" # a .lake with no lakefile beside it
+mkdir -p "$not_lake/.lake/build" "$not_lake/.lake/packages/mathlib/.lake/build"
+manifest .lake/packages > "$not_lake/lake-manifest.json"
+custom="$root/github.com/org/custom" # packages kept elsewhere by the manifest
+mkdir -p "$custom/.lake/build" "$custom/.lake/packages/mathlib/.lake/build"
+touch "$custom/lakefile.lean"
+manifest deps > "$custom/lake-manifest.json"
+
+count() { printf '%s\n' "$results" | /usr/bin/grep -cxF -- "$1" || true; }
+for force_find in 0 1; do
+    out_file=$(mktemp)
+    MO_USE_FIND="$force_find" scan_purge_targets "$root" "$out_file"
+    results=$(cat "$out_file")
+    rm -f "$out_file"
+    [[ $(count "$deep/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/mathlib/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/batteries/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/stray/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/Workspace/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/nested-only/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$deep/.lake/packages/linked/.lake/build") -eq 0 ]] || exit 1
+    [[ "$results" != *"linked"* ]] || exit 1
+    [[ $(count "$compact/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$compact/.lake/packages/aesop/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$shallow/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$shallow/.lake/packages/mathlib/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$not_lake/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$not_lake/.lake/packages/mathlib/.lake/build") -eq 0 ]] || exit 1
+    [[ $(count "$custom/.lake/build") -eq 1 ]] || exit 1
+    [[ $(count "$custom/.lake/packages/mathlib/.lake/build") -eq 0 ]] || exit 1
+    while IFS= read -r line; do
+        case "$line" in
+            */.lake | */.lake/packages | */.lake/packages/* | */.lake/config)
+                [[ "$line" == */.lake/packages/*/.lake/build ]] || exit 1
+                ;;
+        esac
+    done <<< "$results"
+done
+
+# Under a cloud-synced root the walk never checked the deeper folders for
+# online-only content, so nothing below its depth limit is listed there.
+lake_package_build_dirs "$deep/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 2 ]] || exit 1
+# A manifest read that times out partway lists nothing, not the names read so far.
+run_with_timeout() {
+    if [[ "$*" == *"packages.1.name"* ]]; then return 124; fi
+    shift
+    "$@"
+}
+lake_package_build_dirs "$deep/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || { echo "partial: ${_PURGE_LAKE_PACKAGE_BUILDS[*]}"; exit 1; }
+cloud="$HOME/Library/CloudStorage/Dropbox/lean/deep"
+mkdir -p "${cloud%/*}"
+cp -R "$deep" "$cloud"
+lake_package_build_dirs "$cloud/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || exit 1
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "purge final sink refuses any artifact with open files and removes it once closed" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -6661,6 +6864,77 @@ SCRIPT
     [[ "$output" == *"PLUTIL_CALLS=1"* ]] || { echo "$output"; return 1; }
 }
 
+@test "purge removal checks reread LaunchAgent plists only after the folder changes" {
+    local la_dir="$HOME/Library/LaunchAgents"
+    mkdir -p "$la_dir"
+    rm -f "$la_dir"/*.plist
+    cat > "$la_dir/com.example.one.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.one</string>
+    <key>Program</key>
+    <string>$HOME/www/p1/target/release/app</string>
+</dict>
+</plist>
+EOF
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+count_file=$(mktemp)
+for i in 1 2 3 4 5 6; do
+    mkdir -p "$HOME/www/p$i/target"
+    touch "$HOME/www/p$i/Cargo.toml"
+done
+run_with_timeout() {
+    shift
+    case "$1" in
+        /usr/bin/plutil) echo plutil >> "$count_file"; /usr/bin/plutil "${@:2}" ;;
+        *) "$@" ;;
+    esac
+}
+calls() { wc -l < "$count_file" | tr -d ' '; }
+# The review, the delete loop and the final guard each ask once per folder,
+# seconds apart; an unchanged folder is read once.
+for i in 2 3 4 5 6; do
+    rc=0
+    purge_artifact_launch_agent_protected "$HOME/www/p$i/target" || rc=$?
+    [[ $rc -eq 1 ]] || { echo "p$i rc=$rc"; exit 1; }
+    SECONDS=$((SECONDS + 3))
+done
+echo "UNCHANGED_CALLS=$(calls)"
+[[ $(calls) -eq 1 ]] || exit 1
+# A plist written between two checks is read at the next one.
+sed "s#/www/p1/#/www/p6/#; s#com.example.one#com.example.two#" \
+    "$HOME/Library/LaunchAgents/com.example.one.plist" > "$HOME/Library/LaunchAgents/com.example.two.plist"
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p6/target" || rc=$?
+[[ $rc -eq 0 ]] || { echo "new reference rc=$rc"; exit 1; }
+[[ $(calls) -eq 3 ]] || { echo "after change calls=$(calls)"; exit 1; }
+# A plist linked in from elsewhere (a dotfiles checkout) is followed, so an edit
+# to its target is seen too.
+mkdir -p "$HOME/dotfiles"
+sed "s#/www/p1/#/www/p5/#; s#com.example.one#com.example.three#" \
+    "$HOME/Library/LaunchAgents/com.example.one.plist" > "$HOME/dotfiles/three.plist"
+/usr/bin/sed -i '' "s#/www/p5/#/www/p4/#" "$HOME/dotfiles/three.plist"
+ln -s "$HOME/dotfiles/three.plist" "$HOME/Library/LaunchAgents/com.example.three.plist"
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p4/target" || rc=$?
+[[ $rc -eq 0 ]] || { echo "linked rc=$rc"; exit 1; }
+SECONDS=$((SECONDS + 3))
+/usr/bin/sed -i '' "s#/www/p4/#/www/p5/#" "$HOME/dotfiles/three.plist"
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p5/target" || rc=$?
+[[ $rc -eq 0 ]] || { echo "edited link target rc=$rc"; exit 1; }
+rm -f "$count_file"
+SCRIPT
+    rm -f "$la_dir"/*.plist
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"UNCHANGED_CALLS=1"* ]] || { echo "$output"; return 1; }
+}
+
 @test "purge fails closed when LaunchAgents directory is unreadable" {
     local la_dir="$HOME/Library/LaunchAgents"
     local proj="$HOME/www/unreadable-la"
@@ -6750,4 +7024,32 @@ SCRIPT
     run grep -B2 'final removal check failed; re-run mo purge to review it again' "$PROJECT_ROOT/lib/clean/project.sh"
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"referenced by a LaunchAgent"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge lsof snapshot discards stderr and invalidates previous evidence" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+mode=clean
+run_with_timeout() {
+    printf 'p123\nf3\nn/current\n'
+    if [[ "$mode" == warning ]]; then
+        printf '%s\n' 'lsof: WARNING: incomplete listing' >&2
+    fi
+}
+_PURGE_SINK_LISTING='n/old-cache'
+_PURGE_SINK_LISTING_SECOND="$SECONDS"
+_purge_take_lsof_snapshots
+[[ "$_PURGE_OPEN_SNAPSHOT" == $'p123\nf3\nn/current' ]] || exit 1
+[[ "$_PURGE_SINK_LISTING" == 'n/old-cache' ]] || exit 1
+mode=warning
+_purge_take_lsof_snapshots
+[[ -z "$_PURGE_OPEN_SNAPSHOT" ]] || exit 1
+_PURGE_SINK_LISTING_SECOND=-1
+rc=0
+_purge_open_listing || rc=$?
+[[ "$rc" -eq 2 && -z "$_PURGE_OPEN_LISTING" ]] || exit 1
+[[ -z "$_PURGE_SINK_LISTING" && -z "$_PURGE_SINK_LISTING_SECOND" ]] || exit 1
+SCRIPT
+    [ "$status" -eq 0 ]
 }
