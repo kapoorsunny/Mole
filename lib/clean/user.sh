@@ -166,6 +166,40 @@ clean_trash() {
     fi
 }
 
+# Check whether a candidate user-cache root overlaps an env-relocated tool home
+# (CARGO_HOME, RUSTUP_HOME) so the generic ~/Library/Caches/* sweep never wipes
+# tool binaries, credentials or installed toolchains when relocated there.
+_user_cache_overlaps_relocated_tool_home() {
+    local candidate="${1%/}"
+    local candidate_physical="${2:-}"
+    local raw_home trimmed home_physical candidate_probe home_probe
+    for raw_home in "${CARGO_HOME:-}" "${RUSTUP_HOME:-}"; do
+        [[ -n "$raw_home" && "$raw_home" == /* ]] || continue
+        case "$raw_home" in
+            *'/../'* | */.. | .. | *$'\n'* | *$'\r'*) continue ;;
+        esac
+        trimmed="${raw_home%/}"
+        [[ -n "$trimmed" ]] || continue
+        home_physical=""
+        if [[ -d "$trimmed" ]]; then
+            home_physical=$(cd -P "$trimmed" 2> /dev/null && pwd -P) || home_physical=""
+        fi
+        for candidate_probe in "$candidate" "$candidate_physical"; do
+            [[ -n "$candidate_probe" ]] || continue
+            for home_probe in "$trimmed" "$home_physical"; do
+                [[ -n "$home_probe" ]] || continue
+                case "$home_probe" in
+                    "$candidate_probe" | "$candidate_probe"/*) return 0 ;;
+                esac
+                case "$candidate_probe" in
+                    "$home_probe"/*) return 0 ;;
+                esac
+            done
+        done
+    done
+    return 1
+}
+
 # Re-resolve the Deno root at the deletion boundary and refuse any candidate
 # that has become it, or that now contains it. Excluding the root while the
 # candidate list is built only proves where it pointed at that moment: a
@@ -182,6 +216,9 @@ _user_cache_deno_delete_guard() {
     local candidate_physical=""
     if [[ -d "$candidate" ]]; then
         candidate_physical=$(cd -P "$candidate" 2> /dev/null && pwd -P) || return 1
+    fi
+    if _user_cache_overlaps_relocated_tool_home "$candidate" "$candidate_physical"; then
+        return 1
     fi
     local deno_physical=""
     if [[ -d "$deno_root" ]]; then
@@ -355,7 +392,8 @@ clean_user_essentials() {
             # `brew cleanup` for downloads, like Mole Mac's downloads-only row.
             case "${user_cache_target##*/}" in
                 # The Browsers row owns Ardia's Chromium caches. Keep its Sparkle state.
-                Google | mbx | Homebrew | com.ardia.browser) continue ;;
+                # TypeScript's typings cache is owned by clean_dev_frontend with editor guards.
+                Google | mbx | Homebrew | com.ardia.browser | typescript | TypeScript) continue ;;
             esac
             # Another Chromium browser keeps its live cache in a plain folder
             # here the way Chrome does under Google; leave it while that
@@ -367,10 +405,16 @@ clean_user_essentials() {
             case "$deno_cache_root" in
                 "$user_cache_target" | "$user_cache_target"/*) continue ;;
             esac
-            if [[ -n "$deno_physical_root" && -d "$user_cache_target" ]]; then
-                local user_cache_physical_target=""
+            local user_cache_physical_target=""
+            if [[ -d "$user_cache_target" ]]; then
                 user_cache_physical_target=$(cd -P "$user_cache_target" 2> /dev/null && pwd -P) ||
                     user_cache_physical_target=""
+            fi
+            if _user_cache_overlaps_relocated_tool_home "$user_cache_target" "$user_cache_physical_target"; then
+                debug_log "User app cache: kept ${user_cache_target##*/}, holds relocated Rust tool home"
+                continue
+            fi
+            if [[ -n "$deno_physical_root" && -n "$user_cache_physical_target" ]]; then
                 case "$deno_physical_root" in
                     "$user_cache_physical_target" | "$user_cache_physical_target"/*) continue ;;
                 esac
@@ -1142,9 +1186,10 @@ clean_brave_old_versions() {
         is_brave_browser_running "${app_paths[@]}"
 }
 
-# Finder metadata (.DS_Store).
+# Home .DS_Store cleanup. AppleDouble metadata is not removed here; external
+# volumes handle those files separately, gated by PROTECT_FINDER_METADATA.
 clean_finder_metadata() {
-    if [[ "$PROTECT_FINDER_METADATA" == "true" ]]; then
+    if [[ "${PROTECT_DS_STORE:-false}" == "true" ]]; then
         return
     fi
     clean_ds_store_tree "$HOME" "Home directory, .DS_Store"
@@ -2055,9 +2100,8 @@ clean_external_volume_target() {
         -o -path "$volume_pattern/.DocumentRevisions-V100"
         -o -path "$volume_pattern/.AppInstallationStaging" \) -prune -o
     )
-    if [[ "$PROTECT_FINDER_METADATA" == "true" ]]; then
-        # The whitelist row protects Finder metadata as a whole, so no
-        # AppleDouble file is a candidate while it is active.
+    if [[ "${PROTECT_FINDER_METADATA:-false}" == "true" ]]; then
+        # The Finder metadata whitelist row keeps AppleDouble `._*` files.
         : > "$metadata_scan_file" || true
     else
         run_with_timeout "$metadata_scan_timeout" find -P "$volume" "${metadata_exclusions[@]}" \
@@ -2129,7 +2173,7 @@ clean_external_volume_target() {
         fi
     done
 
-    if [[ "$PROTECT_FINDER_METADATA" != "true" ]]; then
+    if [[ "${PROTECT_DS_STORE:-false}" != "true" ]]; then
         local finder_rc=0
         clean_ds_store_tree "$volume" "${volume_name} volume, .DS_Store" \
             "$metadata_scan_errors" "${metadata_exclusions[@]}" || finder_rc=$?
@@ -2204,11 +2248,20 @@ clean_external_volume_target() {
 
 # A profile can be redirected after discovery. Check the physical parent
 # again when the shared guard binds the item and at the final removal.
+_ardia_cache_path_is_physical() {
+    local target="$1"
+    local physical_home="" physical_target=""
+    physical_home=$(cd -P "$HOME" 2> /dev/null && pwd -P) || return 1
+    physical_target=$(cd -P "$target" 2> /dev/null && pwd -P) || return 1
+    local expected="${physical_home%/}${target#"${HOME%/}"}"
+    [[ "$physical_target" == "$expected" ]]
+}
+
 _ardia_cache_owner_state() {
     local item="${_MOLE_DEV_GUARDED_PATH:-}"
     if [[ -n "$item" ]]; then
         local parent="${item%/*}"
-        [[ "$(cd -P "$parent" 2> /dev/null && pwd -P)" == "$parent" ]] || return 2
+        _ardia_cache_path_is_physical "$parent" || return 2
     fi
     mole_pgrep_any -x "Ardia" -f '/Ardia[.]app/'
 }
@@ -2220,19 +2273,18 @@ _clean_ardia_browser_caches() {
     local support="$HOME/Library/Application Support/com.ardia.browser/Chromium"
     [[ -d "$cache" || -d "$support" ]] || return 0
 
-    local leaf physical_leaf
+    local leaf
     local -a targets=()
     for leaf in \
         "$cache"/{Default,Profile\ *}/{Cache,Code\ Cache} \
         "$support"/{Default,Profile\ *}/{GPUCache,DawnGraphiteCache,DawnWebGPUCache} \
         "$support"/{GraphiteDawnCache,component_crx_cache,extensions_crx_cache}; do
         [[ -d "$leaf" ]] || continue
-        physical_leaf=$(cd -P "$leaf" && pwd -P) || continue
-        [[ "$physical_leaf" == "$leaf" ]] || continue
+        _ardia_cache_path_is_physical "$leaf" || continue
         targets+=("$leaf"/*)
     done
     [[ ${#targets[@]} -gt 0 ]] || return 0
-    local _MOLE_DEV_GUARD_UNKNOWN_REASON="process or cache path state unknown"
+    local _MOLE_DEV_PROCESS_GUARD_UNKNOWN_REASON="process or cache path state unknown"
     local rc=0
     _dev_safe_clean_process_guarded _ardia_cache_owner_state "Ardia" "Ardia cache" \
         "${targets[@]}" "Ardia cache" || rc=$?

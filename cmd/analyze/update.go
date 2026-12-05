@@ -787,9 +787,7 @@ func (m model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.showLargeFiles {
 			if m.largeSelected > 0 {
 				m.largeSelected--
-				if m.largeSelected < m.largeOffset {
-					m.largeOffset = m.largeSelected
-				}
+				m.clampLargeSelection()
 			}
 		} else {
 			m.moveEntrySelection(-1)
@@ -798,13 +796,24 @@ func (m model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.showLargeFiles {
 			if m.largeSelected < len(m.largeFiles)-1 {
 				m.largeSelected++
-				viewport := calculateViewport(m.height, true)
-				if m.largeSelected >= m.largeOffset+viewport {
-					m.largeOffset = m.largeSelected - viewport + 1
-				}
+				m.clampLargeSelection()
 			}
 		} else {
 			m.moveEntrySelection(1)
+		}
+	case "pgup", "pgdown":
+		direction := 1
+		if msg.Type == tea.KeyPgUp {
+			direction = -1
+		}
+		rows := max(calculateViewport(m.height, m.showLargeFiles)/2, 1)
+		if m.showLargeFiles {
+			m.largeSelected += direction * rows
+			m.clampLargeSelection()
+		} else {
+			for range rows {
+				m.moveEntrySelection(direction)
+			}
 		}
 	case "enter", "right", "l", "L":
 		if m.showLargeFiles {
@@ -853,6 +862,23 @@ func (m model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cancelOverviewScans([]string{m.path})
 		m.cancelBackgroundCacheWrites([]string{m.path})
 		invalidateCacheTree(m.path)
+		for path := range m.oldDownloadsSize {
+			if pathTouchesRemoved(path, []string{m.path}) {
+				delete(m.oldDownloadsSize, path)
+			}
+		}
+		for i := range m.history {
+			if !m.history[i].IsOverview {
+				continue
+			}
+			for j := range m.history[i].Entries {
+				entry := &m.history[i].Entries[j]
+				if isOldDownloadsOverviewPath(entry.Path) && pathTouchesRemoved(entry.Path, []string{m.path}) {
+					entry.Size = -1
+					entry.State = scanComplete
+				}
+			}
+		}
 		m.status = "Refreshing..."
 		m.scanning = true
 		if m.totalFiles > 0 {

@@ -1373,6 +1373,57 @@ EOF
     [[ "$output" == *PNPM_OK* ]] || { echo "$output"; return 1; }
 }
 
+@test "PDM installs and project plugins survive the cache sweep while PDM caches are still cleaned" {
+    # With install.cache on, project environments symlink into
+    # ~/Library/Caches/pdm/packages, and `pdm install --plugins` puts project
+    # plugins under plugins/, beside the caches `pdm cache clear` empties.
+    # The generic sweep used to take the whole pdm root.
+    run env HOME="$BATS_TEST_TMPDIR/home" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME/.config/mole"
+source "$PROJECT_ROOT/bin/clean.sh"
+# A saved entry of the user's own replaces the default rows, so only the
+# hard-safety list can keep the PDM folders.
+printf '%s\n' "$HOME/keep-unrelated/*" > "$HOME/.config/mole/whitelist"
+load_mole_whitelist "$HOME"
+pip3() { return 1; }
+run_with_timeout() { shift; "$@"; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+pdm_cache="$HOME/Library/Caches/pdm"
+installed="$pdm_cache/packages/requests-2.32.3-py3-none-any/lib/requests/__init__.py"
+plugin="$pdm_cache/plugins/demo-0123456789ab/lib/python3.12/site-packages/pdm_demo/__init__.py"
+for DRY_RUN in true false; do
+    export DRY_RUN
+    mkdir -p "${installed%/*}" "${plugin%/*}" "$pdm_cache/http/0" "$pdm_cache/wheels/ab" \
+        "$HOME/Library/Caches/ordinary-app"
+    printf 'INSTALLED' > "$installed"
+    printf 'PLUGIN' > "$plugin"
+    printf 'response' > "$pdm_cache/http/0/entry"
+    printf 'wheel' > "$pdm_cache/wheels/ab/demo-1.0-py3-none-any.whl"
+    printf 'junk' > "$HOME/Library/Caches/ordinary-app/junk"
+    clean_user_essentials > /dev/null
+    clean_dev_python > /dev/null
+    [[ "$(cat "$installed")" == INSTALLED ]] || { echo "PACKAGES_LOST:$DRY_RUN"; exit 1; }
+    [[ "$(cat "$plugin")" == PLUGIN ]] || { echo "PLUGINS_LOST:$DRY_RUN"; exit 1; }
+    if [[ "$DRY_RUN" == false ]]; then
+        [[ ! -e "$pdm_cache/http/0" ]] || { echo "HTTP_KEPT"; exit 1; }
+        [[ ! -e "$pdm_cache/wheels/ab" ]] || { echo "WHEELS_KEPT"; exit 1; }
+        # Positive control: the generic sweep really ran.
+        [[ ! -e "$HOME/Library/Caches/ordinary-app/junk" ]] || { echo "SWEEP_SKIPPED"; exit 1; }
+    else
+        [[ -f "$pdm_cache/http/0/entry" ]] || { echo "DRY_RUN_REMOVED"; exit 1; }
+    fi
+done
+echo PDM_OK
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *PDM_OK* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_dev_npm falls back to default cache when npm path is invalid" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1671,6 +1722,65 @@ EOF
     [[ "$output" == *"CASE=custom-bun-cache:1then0 RM=0 "* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"CASE=custom-bun-cache:2 RM=0 ORPHAN=0"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"CASE=custom-bun-cache:1 RM=1 ORPHAN=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "bun owner cleanup runs bun pm inside a package.json folder of its own, wherever mo clean starts" {
+    # bun 1.4 runs `bun pm` only inside a project: started from HOME, both the
+    # cache lookup and `bun pm cache rm` exited 1 and the cache was never
+    # cleaned. Both now run from one Mole-owned folder that holds only an empty
+    # package.json, and nothing is written where mo clean started.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+safe_clean() { echo "SAFE_CLEAN:$2"; }
+run_with_timeout() { shift; "$@"; }
+bun_process_state() { return 1; }
+TRACE="$HOME/bun-cwd.trace"
+bun() {
+    if [[ "$1" == pm && ! -f "$PWD/package.json" ]]; then
+        echo "error: No package.json was found for directory \"$PWD\"" >&2
+        return 1
+    fi
+    case "$*" in
+        --version) echo "1.4.2" ;;
+        'pm cache')
+            echo "LOOKUP_IN=$PWD" >> "$TRACE"
+            printf '%s\n' "$HOME/.bun/install/cache"
+            ;;
+        'pm cache rm')
+            echo "RM_IN=$PWD" >> "$TRACE"
+            echo "RM_FILES=$(ls -A "$PWD" | tr '\n' ' ')" >> "$TRACE"
+            echo "RM_PACKAGE_JSON=$(cat "$PWD/package.json")" >> "$TRACE"
+            ;;
+    esac
+}
+mkdir -p "$HOME/.bun/install/cache/pkg@1.0.0" "$HOME/start"
+cd "$HOME/start"
+export DRY_RUN=false
+: > "$TRACE"
+clean_bun_cache > "$HOME/bun-clean.out" 2>&1 || echo "CLEAN_RC=$?"
+lookup_dir=$(sed -n 's/^LOOKUP_IN=//p' "$TRACE")
+rm_dir=$(sed -n 's/^RM_IN=//p' "$TRACE")
+echo "LOOKUPS=$(grep -c '^LOOKUP_IN=' "$TRACE" || true) RMS=$(grep -c '^RM_IN=' "$TRACE" || true)"
+if [[ -n "$lookup_dir" && "$lookup_dir" == "$rm_dir" ]]; then echo "SAME_DIR=yes"; else echo "SAME_DIR=no"; fi
+if [[ "$rm_dir" == "$HOME/start"* ]]; then echo "IN_START=yes"; else echo "IN_START=no"; fi
+grep '^RM_FILES=\|^RM_PACKAGE_JSON=' "$TRACE" || true
+echo "START_LEFT=$(ls -A "$HOME/start" | tr '\n' ' ')"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"CLEAN_RC="* ]] || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | grep -Fxq "LOOKUPS=1 RMS=1" || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | grep -Fxq "SAME_DIR=yes" || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | grep -Fxq "IN_START=no" || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | grep -Fxq "RM_FILES=package.json " || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | grep -Fxq "RM_PACKAGE_JSON={}" || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | grep -Fxq "START_LEFT=" || { echo "$output"; return 1; }
 }
 
 @test "bun process probe also sees bunx" {
@@ -3112,8 +3222,11 @@ EOF
     # the live cache (issue #1378). Scope stays redundant download copies only.
     mkdir -p \
         "$HOME/.local/share/mise/cargo/registry/cache" \
+        "$HOME/.local/share/mise/cargo/registry/index" \
         "$HOME/.local/share/mise/cargo/registry/src" \
-        "$HOME/.local/share/mise/cargo/git"
+        "$HOME/.local/share/mise/cargo/git" \
+        "$HOME/.local/share/mise/rustup/toolchains" \
+        "$HOME/.local/share/mise/rustup/downloads"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
         CARGO_HOME="$HOME/.local/share/mise/cargo" \
@@ -3125,6 +3238,7 @@ source "$PROJECT_ROOT/lib/clean/dev.sh"
 safe_clean() { echo "$2|$1"; }
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
 clean_dev_rust
 EOF
 
@@ -3143,7 +3257,7 @@ EOF
 @test "clean_dev_rust rejects a registry cache root that escapes CARGO_HOME" {
     cargo_home="$HOME/custom-cargo"
     outside_root="$HOME/outside-registry-cache"
-    mkdir -p "$cargo_home/registry" "$outside_root/crate-data"
+    mkdir -p "$cargo_home/registry/index" "$outside_root/crate-data"
     ln -s "$outside_root" "$cargo_home/registry/cache"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" CARGO_HOME="$cargo_home" \
@@ -3153,6 +3267,7 @@ source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
 safe_clean() { printf 'DELETE=%s|%s\n' "$2" "$1"; }
 note_activity() { :; }
 clean_dev_rust
@@ -3168,7 +3283,8 @@ EOF
     mkdir -p \
         "$HOME/.cargo/registry/cache" \
         "$HOME/.cargo/registry/src" \
-        "$HOME/.cargo/git"
+        "$HOME/.cargo/git" \
+        "$HOME/.rustup/downloads"
 
     run env -u CARGO_HOME -u RUSTUP_HOME \
         HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
@@ -3180,6 +3296,7 @@ source "$PROJECT_ROOT/lib/clean/dev.sh"
 safe_clean() { echo "$2|$1"; }
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
 clean_dev_rust
 EOF
 
@@ -3195,12 +3312,14 @@ EOF
 }
 
 @test "clean_dev_rust skips dependency caches while cargo is active" {
+    mkdir -p "$HOME/.rustup/downloads"
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 0; }
+rustup_process_state() { return 1; }
 mole_defer_cleanup_family() { printf 'DEFER=%s\n' "$1"; }
 safe_clean() { printf 'DELETE=%s|%s\n' "$2" "$1"; }
 clean_dev_rust
@@ -3215,12 +3334,14 @@ EOF
 }
 
 @test "clean_dev_rust fails closed when process state is unknown" {
+    mkdir -p "$HOME/.rustup/downloads"
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 mole_cleanup_targets_exist() { return 0; }
 rust_build_process_state() { return 2; }
+rustup_process_state() { return 1; }
 safe_clean() { printf 'DELETE=%s|%s\n' "$2" "$1"; }
 note_activity() { :; }
 clean_dev_rust
@@ -3372,10 +3493,142 @@ expect "$HOME/.local/share/mise/cargo" "$HOME/.local/share/mise/cargo"
 expect "relative/cargo" "$HOME/.cargo"
 expect "$HOME/../evil" "$HOME/.cargo"
 expect "/tmp/foo/../bar" "$HOME/.cargo"
+expect "$HOME" "$HOME/.cargo"
+expect "$HOME/Downloads" "$HOME/.cargo"
+expect "$HOME/Documents" "$HOME/.cargo"
+expect "/" "$HOME/.cargo"
+expect "/tmp" "$HOME/.cargo"
 exit $fail
 EOF
 
     [ "$status" -eq 0 ]
+}
+
+@test "clean_dev_rust rejects HOME, unmarked custom homes, and active rustup downloads" {
+    mkdir -p "$HOME/Downloads" "$HOME/unmarked-rustup/downloads" "$HOME/unmarked-cargo/registry/cache"
+    printf 'keep\n' > "$HOME/Downloads/important.zip"
+    printf 'keep\n' > "$HOME/unmarked-rustup/downloads/archive.tar"
+    printf 'keep\n' > "$HOME/unmarked-cargo/registry/cache/crate.crate"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        RUSTUP_HOME="$HOME" \
+        CARGO_HOME="$HOME/unmarked-cargo" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
+clean_dev_rust
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -f "$HOME/Downloads/important.zip" ]
+    [ -f "$HOME/unmarked-cargo/registry/cache/crate.crate" ]
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        RUSTUP_HOME="$HOME/unmarked-rustup" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+rust_build_process_state() { return 1; }
+rustup_process_state() { return 1; }
+clean_dev_rust
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -f "$HOME/unmarked-rustup/downloads/archive.tar" ]
+
+    mkdir -p "$HOME/.rustup/downloads"
+    printf 'busy\n' > "$HOME/.rustup/downloads/toolchain.tar"
+    run env -u CARGO_HOME -u RUSTUP_HOME HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+rust_build_process_state() { return 1; }
+rustup_process_state() { return 0; }
+mole_defer_cleanup_family() { printf 'DEFER=%s\n' "$1"; }
+clean_dev_rust
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER=Rustup"* ]] || return 1
+    [ -f "$HOME/.rustup/downloads/toolchain.tar" ]
+}
+
+@test "clean_dev_typescript guards both macOS and XDG TypeScript caches while editors run" {
+    mkdir -p "$HOME/Library/Caches/typescript/5.8" "$HOME/.cache/typescript/5.8"
+    printf 'a\n' > "$HOME/Library/Caches/typescript/5.8/types.json"
+    printf 'b\n' > "$HOME/.cache/typescript/5.8/types.json"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+typescript_cache_process_state() { return 0; }
+mole_defer_cleanup_family() { printf 'DEFER=%s\n' "$1"; }
+clean_dev_typescript
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER=TypeScript"* ]] || return 1
+    [ -f "$HOME/Library/Caches/typescript/5.8/types.json" ]
+    [ -f "$HOME/.cache/typescript/5.8/types.json" ]
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+note_activity() { :; }
+typescript_cache_process_state() { return 1; }
+clean_dev_typescript
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ ! -e "$HOME/Library/Caches/typescript/5.8" ]
+    [ ! -e "$HOME/.cache/typescript/5.8" ]
+}
+
+@test "_mole_lsof_stderr_has_error ignores unreachable mount warnings but catches opendir failures" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+f=$(mktemp "$HOME/lsof-err.XXXXXX")
+cat > "$f" << 'ERR'
+lsof: WARNING: can't stat() smbfs file system /Volumes/NAS
+      Output information may be incomplete.
+ERR
+! _mole_lsof_stderr_has_error "$f" || { echo "false positive on mount warning"; exit 1; }
+printf "lsof: WARNING: can't opendir(/private/tmp/locked): Permission denied\n" >> "$f"
+_mole_lsof_stderr_has_error "$f" || { echo "missed real opendir error"; exit 1; }
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
 @test "clean_developer_tools runs key stages" {
@@ -4593,6 +4846,118 @@ EOF
         return 1
     }
     [[ "$output" == *"SAFE_CLEAN:Chrome DevTools MCP extension cache|$profile/extensions_crx_cache/candidate"* ]]
+}
+
+@test "clean_playwright_mcp_caches cleans idle profile cache leaves and keeps sign-ins" {
+    root="$HOME/Library/Caches/ms-playwright-mcp"
+    rm -rf "$root"
+    for name in mcp-chrome-idle mcp-chrome-busy; do
+        mkdir -p "$root/$name/Default/Cache" "$root/$name/Default/Code Cache" \
+            "$root/$name/Default/GPUCache" "$root/$name/Default/Local Storage/leveldb"
+        touch "$root/$name/Default/Cache/data" "$root/$name/Default/Code Cache/data" \
+            "$root/$name/Default/GPUCache/data" "$root/$name/Default/Cookies" \
+            "$root/$name/Default/Local Storage/leveldb/state" "$root/$name/Local State"
+    done
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+# Only the busy profile has a Chrome started on it.
+pgrep() { [[ "$2" == *"mcp-chrome-busy"* ]]; }
+mole_defer_cleanup_family() { echo "DEFER:$1"; }
+safe_clean() { echo "SAFE_CLEAN:${*: -1}|$*"; }
+clean_playwright_mcp_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"SAFE_CLEAN:Playwright MCP cache|"*"$root/mcp-chrome-idle/Default/Cache/data"* ]] || return 1
+    [[ "$output" == *"$root/mcp-chrome-idle/Default/Code Cache/data"* ]] || return 1
+    [[ "$output" == *"$root/mcp-chrome-idle/Default/GPUCache/data"* ]] || return 1
+    [[ $(grep -c "SAFE_CLEAN:" <<< "$output") -eq 1 ]] || return 1
+    [[ "$output" == *"DEFER:Playwright MCP"* ]] || return 1
+    [[ "$output" != *"mcp-chrome-busy/Default"* ]] || return 1
+    [[ "$output" != *"Cookies"* ]] || return 1
+    [[ "$output" != *"Local Storage"* ]] || return 1
+    [[ "$output" != *"Local State"* ]]
+}
+
+@test "clean_playwright_mcp_caches keeps a profile whose SingletonLock names a live pid" {
+    root="$HOME/Library/Caches/ms-playwright-mcp"
+    rm -rf "$root"
+    mkdir -p "$root/mcp-chrome-locked/Default/Cache"
+    touch "$root/mcp-chrome-locked/Default/Cache/data"
+    ln -s "host-$$" "$root/mcp-chrome-locked/SingletonLock"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+pgrep() { return 1; }
+mole_defer_cleanup_family() { echo "DEFER:$1"; }
+safe_clean() { echo "UNEXPECTED_CLEAN:$1"; }
+clean_playwright_mcp_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER:Playwright MCP"* ]] || return 1
+    [[ "$output" != *"UNEXPECTED_CLEAN"* ]]
+}
+
+@test "clean_playwright_mcp_caches asks again before deleting and defers a profile that started" {
+    root="$HOME/Library/Caches/ms-playwright-mcp"
+    rm -rf "$root"
+    mkdir -p "$root/mcp-chrome-late/Default/Cache"
+    touch "$root/mcp-chrome-late/Default/Cache/data"
+    calls="$HOME/pw-mcp-pgrep-calls"
+    rm -f "$calls"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" CALLS="$calls" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+# Idle during the scan, then a Chrome starts on the profile.
+pgrep() {
+    echo call >> "$CALLS"
+    [[ $(wc -l < "$CALLS") -gt 1 ]]
+}
+mole_defer_cleanup_family() { echo "DEFER:$1"; }
+safe_clean() { echo "UNEXPECTED_CLEAN:$*"; }
+clean_playwright_mcp_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER:Playwright MCP"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"UNEXPECTED_CLEAN"* ]]
+}
+
+@test "clean_playwright_mcp_caches refuses linked profiles and cache leaves" {
+    root="$HOME/Library/Caches/ms-playwright-mcp"
+    outside="$HOME/pw-mcp-outside"
+    rm -rf "$root" "$outside"
+    mkdir -p "$outside/Default/Cache" "$outside/Cache" "$root/mcp-chrome-leaf/Default"
+    touch "$outside/Default/Cache/external" "$outside/Cache/external"
+    ln -s "$outside" "$root/mcp-chrome-linked"
+    ln -s "$outside/Cache" "$root/mcp-chrome-leaf/Default/Cache"
+    mkdir -p "$root/mcp-chrome-default/"
+    ln -s "$outside/Default" "$root/mcp-chrome-default/Default"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+pgrep() { return 1; }
+safe_clean() { echo "UNEXPECTED_CLEAN:$1"; }
+clean_playwright_mcp_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"UNEXPECTED_CLEAN"* ]] || { echo "$output"; return 1; }
+    [[ -f "$outside/Default/Cache/external" && -f "$outside/Cache/external" ]]
 }
 
 @test "report_agent_worktree_candidates reports large worktree containers as review only" {
@@ -6292,3 +6657,69 @@ EOF
     [[ "$rest" != *"CLEAN:"* ]] || { echo "$output"; return 1; }
 }
 
+@test "clean_corepack_cache sets COREPACK_ENABLE_NETWORK=0" {
+    mkdir -p "$HOME/.cache/node/corepack"
+    printf 'cached\n' > "$HOME/.cache/node/corepack/pkg.tgz"
+    local stub="$HOME/corepack-stub"
+    mkdir -p "$stub"
+    cat > "$stub/corepack" <<'EOF'
+#!/bin/bash
+printf 'COREPACK_ENABLE_NETWORK=%s ARGS=%s\n' "${COREPACK_ENABLE_NETWORK:-unset}" "$*" > "$HOME/corepack.env"
+exit 0
+EOF
+    chmod +x "$stub/corepack"
+
+    run env HOME="$HOME" PATH="$stub:$PATH" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+is_path_whitelisted() { return 1; }
+should_protect_path() { return 1; }
+clean_corepack_cache
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -f "$HOME/corepack.env" ] || { echo "$output"; return 1; }
+    [[ "$(cat "$HOME/corepack.env")" == "COREPACK_ENABLE_NETWORK=0 ARGS=cache clean" ]] || { cat "$HOME/corepack.env"; return 1; }
+}
+
+@test "NuGet and Playwright MCP guards reject symlink swaps at the delete boundary" {
+    mkdir -p "$HOME/.local/share/NuGet/v3-cache" "$HOME/Library/Caches/ms-playwright" "$HOME/outside"
+    ln -s "$HOME/outside" "$HOME/.local/share/NuGet/v3-cache/swapped"
+    ln -s "$HOME/outside" "$HOME/Library/Caches/ms-playwright/mcp-chrome"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+mole_pgrep_any() { return 1; }
+nuget_rc=0
+_MOLE_DEV_GUARDED_PATH="$HOME/.local/share/NuGet/v3-cache/swapped" _nuget_cache_guard_state || nuget_rc=$?
+mcp_rc=0
+_MOLE_DEV_GUARDED_PATH="$HOME/Library/Caches/ms-playwright/mcp-chrome" playwright_mcp_profiles_process_state || mcp_rc=$?
+printf 'nuget=%d mcp=%d\n' "$nuget_rc" "$mcp_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"nuget=2 mcp=2"* ]] || { echo "$output"; return 1; }
+}
+
+
+@test "rustup_process_state treats rustup-init and toolchain-installing proxies as downloads writers" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+RUNNING=""
+pgrep() { [[ "$1" == "-x" && -n "$RUNNING" && "$RUNNING" =~ ^($2)$ ]]; }
+for name in rustup rustup-init cargo rustc; do
+    RUNNING="$name"
+    state=0; rustup_process_state || state=$?
+    [[ $state -eq 0 ]] || { echo "$name not seen as active: $state"; exit 1; }
+done
+RUNNING="rust-analyzer"
+state=0; rustup_process_state || state=$?
+[[ $state -eq 1 ]] || { echo "unrelated process blocked downloads: $state"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}

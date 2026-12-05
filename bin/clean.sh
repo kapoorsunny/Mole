@@ -34,6 +34,7 @@ if [[ "${MOLE_DRY_RUN:-0}" == "1" ]]; then
     DRY_RUN=true
 fi
 PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
 EXTERNAL_VOLUME_TARGET=""
 IS_M_SERIES=$([[ "$(uname -m)" == "arm64" ]] && echo "true" || echo "false")
 
@@ -123,7 +124,8 @@ if [[ ${#WHITELIST_PATTERNS[@]} -gt 0 ]]; then
     for entry in "${WHITELIST_PATTERNS[@]}"; do
         if [[ "$entry" == "$FINDER_METADATA_SENTINEL" ]]; then
             PROTECT_FINDER_METADATA=true
-            break
+        elif [[ "$entry" == "$DS_STORE_SENTINEL" ]]; then
+            PROTECT_DS_STORE=true
         fi
     done
 fi
@@ -221,7 +223,7 @@ register_dry_run_cleanup_target() {
 
     local path="$1"
     local identity
-    identity=$(mole_path_identity "$path")
+    mole_path_identity "$path" identity
 
     if [[ ${#DRY_RUN_SEEN_IDENTITIES[@]} -gt 0 ]] && mole_identity_in_list "$identity" "${DRY_RUN_SEEN_IDENTITIES[@]}"; then
         return 1
@@ -241,7 +243,7 @@ append_dry_run_cleanup_target() {
     local item_count="${3:-1}"
     local size_known="${4:-true}"
     local identity
-    identity=$(mole_path_identity "$path")
+    mole_path_identity "$path" identity
 
     [[ "$size_kb" =~ ^[0-9]+$ ]] || {
         size_kb=0
@@ -278,17 +280,17 @@ record_dry_run_cleanup_target() {
         return "$pending_clean_cancel"
     fi
     if [[ "${_MOLE_DRY_RUN_TARGET_PREVALIDATED:-false}" != "true" ]]; then
-        if declare -f should_protect_path > /dev/null 2>&1 && should_protect_path "$path" 2> /dev/null; then
+        if declare -F should_protect_path > /dev/null 2>&1 && should_protect_path "$path" 2> /dev/null; then
             return 1
         fi
-        if declare -f is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path" 2> /dev/null; then
+        if declare -F is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path" 2> /dev/null; then
             return 1
         fi
-        if declare -f holds_compiled_model_cache > /dev/null 2>&1 && holds_compiled_model_cache "$path" 2> /dev/null; then
+        if declare -F holds_compiled_model_cache > /dev/null 2>&1 && holds_compiled_model_cache "$path" 2> /dev/null; then
             return 1
         fi
         # Keep preview eligibility identical to real cleanup (#1390 / PR #1391).
-        if declare -f _mole_should_refuse_live_user_cache_path > /dev/null 2>&1; then
+        if declare -F _mole_should_refuse_live_user_cache_path > /dev/null 2>&1; then
             local live_cache_state=0
             _mole_should_refuse_live_user_cache_path "$path" || live_cache_state=$?
             if [[ $live_cache_state -eq 0 || $live_cache_state -eq 2 ]]; then
@@ -299,9 +301,9 @@ record_dry_run_cleanup_target() {
                 return "$live_cache_state"
             fi
         fi
-        if declare -f _mole_is_sqlite_database_path > /dev/null 2>&1 &&
+        if declare -F _mole_is_sqlite_database_path > /dev/null 2>&1 &&
             _mole_is_sqlite_database_path "$path" &&
-            declare -f _mole_sqlite_database_in_use > /dev/null 2>&1; then
+            declare -F _mole_sqlite_database_in_use > /dev/null 2>&1; then
             local sqlite_state=0
             _mole_sqlite_database_in_use "$path" || sqlite_state=$?
             if [[ $sqlite_state -eq 0 || $sqlite_state -eq 2 ]]; then

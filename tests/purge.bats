@@ -2660,6 +2660,59 @@ EOF
 	[[ "$output" != *"No artifacts were removed"* ]] || return 1
 }
 
+@test "purge colors its row and summary sizes by unit, like mo clean" {
+	run env -u NO_COLOR HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_node_modules_is_protected() { return 1; }
+for project in colors-gb colors-mb colors-kb; do
+    artifact="$HOME/www/$project/node_modules"
+    mkdir -p "$artifact"
+    printf 'payload\n' > "$artifact/file"
+    touch "$HOME/www/$project/package.json"
+    touch -t 202001010101 "$artifact" "$artifact/file"
+done
+PURGE_SEARCH_PATHS=("$HOME/www")
+get_dir_size_kb() {
+    case "$1" in
+        */colors-gb/*) printf '2000000\n' ;;
+        */colors-mb/*) printf '5000\n' ;;
+        *) printf '200\n' ;;
+    esac
+}
+safe_remove() { return 0; }
+MOLE_DRY_RUN=1 clean_project_artifacts < /dev/null
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	local rows="$output"
+	local esc=$'\033'
+	[[ "$rows" == *"colors-gb/node_modules${esc}[0m, ${esc}[0;31m2.05GB${esc}[0m"* ]] || { echo "$rows"; return 1; }
+	[[ "$rows" == *"colors-mb/node_modules${esc}[0m, ${esc}[0;33m5.1MB${esc}[0m"* ]] || { echo "$rows"; return 1; }
+	[[ "$rows" == *"colors-kb/node_modules${esc}[0m, ${esc}[0;32m205KB${esc}[0m"* ]] || { echo "$rows"; return 1; }
+
+	local dry
+	for dry in 1 0; do
+		run env -u NO_COLOR HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 MOLE_SKIP_MAIN=1 DRY="$dry" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/purge.sh"
+export MOLE_DRY_RUN="$DRY"
+clean_project_artifacts() {
+    PURGE_RUN_OUTCOME=completed
+    printf '5000\n' > "$HOME/.cache/mole/purge_stats"
+    printf '1\n' > "$HOME/.cache/mole/purge_count"
+}
+perform_purge < /dev/null
+EOF
+		[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+		if [[ "$dry" == 1 ]]; then
+			[[ "$output" == *"Would free approximately: ${esc}[0;33m5.1MB${esc}[0m"* ]] || { echo "$output"; return 1; }
+		else
+			[[ "$output" == *"Estimated space freed: ${esc}[0;33m5.1MB${esc}[0m"* ]] || { echo "$output"; return 1; }
+		fi
+	done
+}
+
 @test "clean_project_artifacts: handles empty menu options under set -u" {
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -4988,7 +5041,7 @@ EOF
 }
 
 @test "scan_purge_targets skips online-only cloud folders and never uses fd for a cloud root (#1679)" {
-	local cloud="$HOME/Library/CloudStorage/GoogleDrive-test"
+	local cloud="$HOME/Library/CloudStorage/CloudDrive-test"
 	mkdir -p "$cloud/Local/app/node_modules" "$cloud/OnlineOnly/app/node_modules"
 	touch "$cloud/Local/app/package.json" "$cloud/OnlineOnly/app/package.json"
 
@@ -6047,6 +6100,16 @@ done
 # online-only content, so nothing below its depth limit is listed there.
 lake_package_build_dirs "$deep/.lake/build"
 [[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 2 ]] || exit 1
+# A malformed manifest whose packages field is an object instead of an array is ignored.
+dict_pkg="$root/github.com/org/dict-pkg"
+mkdir -p "$dict_pkg/.lake/build" "$dict_pkg/.lake/packages/mathlib/.lake/build"
+touch "$dict_pkg/lakefile.lean"
+printf '{"packagesDir":".lake/packages","packages":{"0":{"name":"mathlib"}}}\n' > "$dict_pkg/lake-manifest.json"
+lake_package_build_dirs "$dict_pkg/.lake/build"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || { echo "dict packages: ${_PURGE_LAKE_PACKAGE_BUILDS[*]}"; exit 1; }
+# An already-expired scan deadline lists nothing instead of running unbounded probes.
+lake_package_build_dirs "$deep/.lake/build" "$SECONDS"
+[[ ${#_PURGE_LAKE_PACKAGE_BUILDS[@]} -eq 0 ]] || { echo "expired deadline: ${_PURGE_LAKE_PACKAGE_BUILDS[*]}"; exit 1; }
 # A manifest read that times out partway lists nothing, not the names read so far.
 run_with_timeout() {
     if [[ "$*" == *"packages.1.name"* ]]; then return 124; fi
@@ -6928,6 +6991,18 @@ SECONDS=$((SECONDS + 3))
 rc=0
 purge_artifact_launch_agent_protected "$HOME/www/p5/target" || rc=$?
 [[ $rc -eq 0 ]] || { echo "edited link target rc=$rc"; exit 1; }
+# A stalled stat on a symlinked LaunchAgent fails closed (status 2) instead of
+# hanging or reusing the previous snapshot.
+run_with_timeout() {
+    shift
+    case "$1" in
+        "$STAT_BSD") return 124 ;;
+        *) "$@" ;;
+    esac
+}
+rc=0
+purge_artifact_launch_agent_protected "$HOME/www/p2/target" || rc=$?
+[[ $rc -eq 2 ]] || { echo "stalled stat rc=$rc"; exit 1; }
 rm -f "$count_file"
 SCRIPT
     rm -f "$la_dir"/*.plist
@@ -7052,4 +7127,103 @@ _purge_open_listing || rc=$?
 [[ -z "$_PURGE_SINK_LISTING" && -z "$_PURGE_SINK_LISTING_SECOND" ]] || exit 1
 SCRIPT
     [ "$status" -eq 0 ]
+}
+
+@test "LaunchAgent fingerprint tracks chmod changes and tolerates dangling plist symlinks" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+la="$HOME/Library/LaunchAgents"
+mkdir -p "$la"
+printf '<plist/>' > "$la/com.example.test.plist"
+chmod 600 "$la/com.example.test.plist"
+fp1=$(_purge_launch_agent_fingerprint)
+chmod 644 "$la/com.example.test.plist"
+fp2=$(_purge_launch_agent_fingerprint)
+[[ -n "$fp1" && -n "$fp2" && "$fp1" != "$fp2" ]] || exit 1
+
+ln -s "$HOME/nonexistent.plist" "$la/com.example.dangling.plist"
+fp3=$(_purge_launch_agent_fingerprint)
+[[ -n "$fp3" && "$fp3" != "$fp2" ]] || exit 2
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "lake_package_build_dirs rejects manifest names with control characters" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+proj="$HOME/lean-proj"
+mkdir -p "$proj/packages/evil"
+printf '{"packages":[{"name":"evil\\n../escape","dir":"packages/evil"}]}' > "$proj/lake-manifest.json"
+out=$(lake_package_build_dirs "$proj")
+[[ -z "$out" ]] || { echo "unexpected: $out"; exit 1; }
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "is_project_container skips home-root cloud sync folders and links into them" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+for name in Dropbox "Dropbox (Personal)" "OneDrive" "Google Drive" "My Drive" "Box Sync" MEGA MEGAsync "Nutstore Files" "坚果云" Nextcloud pCloudDrive; do
+    mkdir -p "$HOME/$name/proj"
+    printf '{}' > "$HOME/$name/proj/package.json"
+    ! is_project_container "$HOME/$name" || { echo "sync folder admitted: $name"; exit 1; }
+done
+ln -s "$HOME/Dropbox/proj" "$HOME/work-link"
+! is_project_container "$HOME/work-link" || { echo "symlink into Dropbox admitted"; exit 1; }
+mkdir -p "$HOME/code/proj"
+printf '{}' > "$HOME/code/proj/package.json"
+is_project_container "$HOME/code" || { echo "normal code folder rejected"; exit 1; }
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "_purge_take_launch_agent_snapshots fails closed on unreadable plist or EACCES link, skips dangling links" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+la=$(mktemp -d "$HOME/la-unreadable.XXXXXX")
+_MOLE_PURGE_LAUNCH_AGENTS_DIR="$la"
+
+# Dangling symlink and symlink loop are skipped (launchd cannot load them).
+ln -s "$HOME/missing.plist" "$la/com.example.dangling.plist"
+ln -s "$la/com.example.loop-b.plist" "$la/com.example.loop-a.plist"
+ln -s "$la/com.example.loop-a.plist" "$la/com.example.loop-b.plist"
+_purge_take_launch_agent_snapshots
+[[ "$_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE" == "ok" ]] || { echo "dangling/loop failed closed"; exit 1; }
+
+# Unreadable regular plist (0000) must fail closed.
+printf '<plist/>' > "$la/com.example.secret.plist"
+chmod 000 "$la/com.example.secret.plist"
+_purge_take_launch_agent_snapshots
+state_unreadable="$_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE"
+chmod 644 "$la/com.example.secret.plist"
+rm -f "$la/com.example.secret.plist"
+[[ "$state_unreadable" == "error" ]] || { echo "unreadable plist did not fail closed: $state_unreadable"; exit 1; }
+
+# Symlink into unsearchable directory (EACCES) must fail closed.
+locked=$(mktemp -d "$HOME/locked-dir.XXXXXX")
+printf '<plist/>' > "$locked/agent.plist"
+ln -s "$locked/agent.plist" "$la/com.example.locked.plist"
+chmod 000 "$locked"
+_purge_take_launch_agent_snapshots
+state_eacces="$_PURGE_LAUNCH_AGENT_SNAPSHOT_STATE"
+chmod 755 "$locked"
+[[ "$state_eacces" == "error" ]] || { echo "EACCES symlink did not fail closed: $state_eacces"; exit 1; }
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "is_protected_purge_artifact filters paths that should_protect_path refuses" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+protected_cache="$HOME/www/repo/.claude/skills/helper/__pycache__"
+mkdir -p "$protected_cache"
+printf 'x' > "$protected_cache/mod.pyc"
+is_protected_purge_artifact "$protected_cache" || { echo "protected .claude/skills/__pycache__ was offered"; exit 1; }
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
