@@ -629,6 +629,45 @@ EOF
     rm -rf "$test_home"
 }
 
+@test "clean_user_essentials keeps Cua Driver's daemon socket folder" {
+    # Cua Driver's daemon listens on cua-driver.sock in this folder, and its
+    # clients find it by that path. Bind a real Unix socket there and drive
+    # the real safe_clean_guarded path so should_protect_path decides the batch.
+    local test_home="$HOME/cua-driver-home"
+    local caches="$test_home/Library/Caches"
+    local driver_dir="$caches/cua-driver"
+    local driver_sock="$driver_dir/cua-driver.sock"
+    mkdir -p "$driver_dir" "$caches/ordinary-app"
+    # Bind by relative name: the test HOME is longer than sun_path allows.
+    (cd "$driver_dir" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("cua-driver.sock")')
+    [ -S "$driver_sock" ]
+    printf '4242' > "$driver_dir/cua-driver.pid"
+    printf 'junk\n' > "$caches/ordinary-app/junk"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+clean_rc=0
+clean_user_essentials || clean_rc=$?
+printf 'CLEAN_RC=%s\n' "$clean_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # The ordinary cache is the positive control: the sweep really ran.
+    [ ! -e "$caches/ordinary-app" ] || { echo "$output"; return 1; }
+    [ -S "$driver_sock" ] || { echo "$output"; return 1; }
+    [ -f "$driver_dir/cua-driver.pid" ] || { echo "$output"; return 1; }
+    rm -rf "$test_home"
+}
+
 @test "clean_user_essentials keeps Zellij's resurrectable sessions and plugin permissions" {
     # Zellij serializes every session under contract_version_1/session_info
     # so an exited or crashed session can be resurrected, and keeps the
@@ -666,6 +705,44 @@ EOF
     [ ! -e "$caches/ordinary-app" ] || { echo "$output"; return 1; }
     [ -f "$layout" ] || { echo "$output"; return 1; }
     [ -f "$permissions" ] || { echo "$output"; return 1; }
+    rm -rf "$test_home"
+}
+
+@test "clean_user_essentials keeps Docker's Secrets Engine socket folder" {
+    # Docker Desktop's Secrets Engine listens on engine.sock in this folder,
+    # and its clients find it by that path. Bind a real Unix socket there
+    # and drive the real safe_clean_guarded path so should_protect_path
+    # decides the batch.
+    local test_home="$HOME/docker-secrets-home"
+    local caches="$test_home/Library/Caches"
+    local engine_dir="$caches/docker-secrets-engine"
+    local engine_sock="$engine_dir/engine.sock"
+    mkdir -p "$engine_dir" "$caches/ordinary-app"
+    # Bind by relative name: the test HOME is longer than sun_path allows.
+    (cd "$engine_dir" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("engine.sock")')
+    [ -S "$engine_sock" ]
+    printf 'junk\n' > "$caches/ordinary-app/junk"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+clean_rc=0
+clean_user_essentials || clean_rc=$?
+printf 'CLEAN_RC=%s\n' "$clean_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # The ordinary cache is the positive control: the sweep really ran.
+    [ ! -e "$caches/ordinary-app" ] || { echo "$output"; return 1; }
+    [ -S "$engine_sock" ] || { echo "$output"; return 1; }
     rm -rf "$test_home"
 }
 
@@ -1949,6 +2026,156 @@ EOF
     [[ "$output" == *"REMOVE=$support_home/Library/Application Support/Plain App/GPUCache/data"* ]] || { echo "$output"; return 1; }
 }
 
+@test "clean_application_support_logs keeps caches of a running Electron app that holds no SingletonLock" {
+    # An Electron app that never asks for the single-instance lock (MongoDB
+    # Compass) leaves no SingletonLock, but its helpers still run with
+    # --user-data-dir=<userData>. One perl process stands in for a helper;
+    # fd 3 is closed so a holder outliving the test cannot keep Bats waiting.
+    local support_home="$HOME/support-appsupport-lockless"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/Code Cache/js" "$support/Lockless App/GPUCache/data" \
+        "$support/Lockless/GPUCache/data" "$support/Idle App/GPUCache/data"
+    /usr/bin/perl -e 'sleep 30' -- --type=gpu-process \
+        "--user-data-dir=$support/Lockless App" --shared-files 3>&- &
+    local holder=$!
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+safe_remove() { printf 'REMOVE=%s\n' "$1" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+cat "$HOME/remove-calls"
+EOF
+    kill "$holder" 2> /dev/null || true
+    wait "$holder" 2> /dev/null || true
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"REMOVE=$support/Lockless App/"* ]] || { echo "$output"; return 1; }
+    # A folder whose name is a prefix of the running one is not held by it.
+    [[ "$output" == *"REMOVE=$support/Lockless/GPUCache/data"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"REMOVE=$support/Idle App/GPUCache/data"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_application_support_logs keeps a lockless app's caches when pgrep cannot answer" {
+    # pgrep exits 2 or more on an error; that is unknown, not "no owner".
+    local support_home="$HOME/support-appsupport-pgrep-error"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/GPUCache/data" "$support/Plain Folder/Crashpad/completed"
+    touch "$support/Plain Folder/Crashpad/completed/report.dmp"
+    mole_test_fake_command pgrep "exit 3"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+safe_remove() { printf 'REMOVE=%s\n' "$1" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+cat "$HOME/remove-calls"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"REMOVE=$support/Lockless App/"* ]] || { echo "$output"; return 1; }
+    # A folder with no Code Cache or GPUCache is not asked, so it still goes.
+    [[ "$output" == *"REMOVE=$support/Plain Folder/Crashpad/completed/report.dmp"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_application_support_logs keeps a lockless app that starts after the scan" {
+    # The first probe finds no owner; the app is up by the check before its
+    # first cache folder, which must see it because nothing is cached.
+    local support_home="$HOME/support-appsupport-late-start"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/Code Cache/js" "$support/Lockless App/GPUCache/data" \
+        "$support/Plain Folder/Crashpad/completed"
+    touch "$support/Plain Folder/Crashpad/completed/report.dmp"
+    local calls="$BATS_TEST_TMPDIR/pgrep.calls"
+    mole_test_fake_command pgrep "echo call >> '$calls'
+[[ \$(wc -l < '$calls') -gt 1 ]] && exit 0
+exit 1"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+safe_remove() { printf 'REMOVE=%s\n' "$1" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+cat "$HOME/remove-calls"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(wc -l < "$calls")" -ge 2 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"REMOVE=$support/Lockless App/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"REMOVE=$support/Plain Folder/Crashpad/completed/report.dmp"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_application_support_logs stops the run when the owner probe is interrupted" {
+    # An interrupted pgrep keeps its folder and records the cancellation, so
+    # the next deletion sink refuses instead of cleaning on.
+    local support_home="$HOME/support-appsupport-pgrep-signal"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/Lockless App/GPUCache/data" "$support/Plain Folder/Crashpad/completed"
+    touch "$support/Lockless App/GPUCache/data/blob" "$support/Plain Folder/Crashpad/completed/report.dmp"
+    mole_test_fake_command pgrep "exit 130"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        MOLE_CURRENT_COMMAND=clean MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { printf '2048\n'; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs || true
+printf 'CANCEL=%s\n' "${MOLE_CLEAN_CANCEL_STATUS:-0}"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"CANCEL=130"* ]] || { echo "$output"; return 1; }
+    [ -f "$support/Lockless App/GPUCache/data/blob" ] || { echo "$output"; return 1; }
+    [ -f "$support/Plain Folder/Crashpad/completed/report.dmp" ] || { echo "$output"; return 1; }
+}
+
 @test "clean_application_support_logs uses bulk clean for large Application Support directories" {
     local support_home="$HOME/support-appsupport-bulk"
     run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=true /bin/bash --noprofile --norc << 'EOF'
@@ -2345,6 +2572,35 @@ EOF
     [[ "$output" == *"SCOPED=UTM sandbox cache"* ]] || return 1
     [[ "$output" != *"MISSING="* ]] || return 1
     [[ "$output" != *"RESET="* ]] || return 1
+}
+
+@test "process_container_cache skips an empty Caches folder without listing it" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+_container_cache_list_entries() { echo "LISTED:$1"; _MOLE_CONTAINER_CACHE_ENTRIES=(); }
+
+empty="$HOME/Library/Containers/com.example.Empty"
+hidden="$HOME/Library/Containers/com.example.Hidden"
+mkdir -p "$empty/Data/Library/Caches" "$hidden/Data/Library/Caches"
+touch "$hidden/Data/Library/Caches/.state"
+total_size=0
+total_size_partial=false
+cleaned_count=0
+found_any=false
+precise_size_limit=64
+precise_size_used=0
+process_container_cache "$empty"
+process_container_cache "$hidden"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"LISTED:$HOME/Library/Containers/com.example.Empty/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LISTED:$HOME/Library/Containers/com.example.Hidden/Data/Library/Caches"* ]] || { echo "$output"; return 1; }
 }
 
 @test "process_container_cache counts only items safe_remove actually removed (#1471)" {

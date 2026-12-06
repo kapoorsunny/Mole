@@ -4781,6 +4781,74 @@ EOF
     [[ "$output" != *"/Foo Bar.app|"* ]]
 }
 
+@test "match_apps_by_name selects none of several apps an exact name fits" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|$HOME/Applications/Comet Apps.localized/Postman.app|Postman|ai.perplexity.comet.app.Default-aaaa|2 MB|1000000|2048"
+	"1001|$HOME/Applications/Chrome Apps.localized/Postman.app|Postman|com.google.Chrome.app.Default-aaaa|2 MB|1000001|2048"
+	"1002|/Applications/Postman.app|Postman|com.postmanlabs.mac|323 MB|1000002|330752"
+	"1003|/Applications/Postman Agent.app|Postman Agent|com.postmanlabs.agent|90 MB|1000003|92160"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "Postman"
+echo "count=${#selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"count=0"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"'Postman' matches 3 applications; skipping this name"* ]] || return 1
+    [[ "$output" == *"Comet Apps.localized/Postman.app"* ]] || return 1
+    [[ "$output" == *"Chrome Apps.localized/Postman.app"* ]] || return 1
+    [[ "$output" == *"  /Applications/Postman.app"* ]] || return 1
+    [[ "$output" != *"Postman Agent.app"* ]]
+}
+
+@test "match_apps_by_name selects none of several apps a joined multi-word name fits" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|$HOME/Applications/Chrome Apps.localized/Visual Studio Code.app|Visual Studio Code|com.google.Chrome.app.Default-bbbb|2 MB|1000000|2048"
+	"1001|/Applications/Visual Studio Code.app|Visual Studio Code|com.microsoft.VSCode|400 MB|1000001|409600"
+	"1002|/Applications/Visual Studio Code - Insiders.app|Visual Studio Code - Insiders|com.microsoft.VSCodeInsiders|400 MB|1000002|409600"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "Visual" "Studio" "Code"
+echo "count=${#selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"count=0"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"'Visual Studio Code' matches 2 applications; skipping this name"* ]] || return 1
+    [[ "$output" != *"Insiders.app"* ]]
+}
+
+@test "match_apps_by_name keeps the other names when one name is ambiguous" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|$HOME/Applications/Chrome Apps.localized/Postman.app|Postman|com.google.Chrome.app.Default-aaaa|2 MB|1000000|2048"
+	"1001|/Applications/Postman.app|Postman|com.postmanlabs.mac|323 MB|1000001|330752"
+	"1002|/Applications/Zed.app|Zed|dev.zed.Zed|186 MB|1000002|190464"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "Postman" "Zed"
+echo "count=${#selected_apps[@]}"
+echo "match=${selected_apps[0]}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"count=1"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"match=1002|/Applications/Zed.app|"* ]] || return 1
+    [[ "$output" == *"'Postman' matches 2 applications; skipping this name"* ]]
+}
+
 @test "match_apps_by_name warns on no match" {
     run /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -4796,6 +4864,60 @@ EOF
     [ "$status" -eq 0 ]
     [[ "$output" == *"Warning: No application found matching 'nonexistent'"* ]] || return 1
     [[ "$output" == *"count=0"* ]]
+}
+
+@test "match_apps_by_name matches names holding glob characters as written" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+apps_data=(
+	"1000|/Applications/Example [Beta].app|Example [Beta]|com.example.beta|1 MB|1000000|1024"
+	"1001|/Applications/Ask Me?.app|Ask Me?|com.example.ask|1 MB|1000001|1024"
+	"1002|/Applications/Star*Tool.app|Star*Tool|com.example.star|1 MB|1000002|1024"
+	"1003|/Applications/Back\Slash.app|Back\Slash|com.example.back|1 MB|1000003|1024"
+	"1004|/Applications/Example X.app|Example X|com.example.x|1 MB|1000004|1024"
+)
+selected_apps=()
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+for query in 'Example [Beta]' 'ask me?' 'Star*Tool' 'Back\Slash' '[Beta]' 'Ex*' 'Example ?'; do
+    selected_apps=()
+    match_apps_by_name "$query" > /dev/null
+    names=""
+    for app in "${selected_apps[@]+"${selected_apps[@]}"}"; do
+        IFS='|' read -r _ _ name _ <<< "$app"
+        names+="<$name>"
+    done
+    printf '%s=%s\n' "$query" "$names"
+done
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    # Whole lines, so one query's result cannot satisfy another's. Ex* and
+    # Example ? stay literal: no wildcard reaches Example X.
+    local expected
+    expected='Example [Beta]=<Example [Beta]>
+ask me?=<Ask Me?>
+Star*Tool=<Star*Tool>
+Back\Slash=<Back\Slash>
+[Beta]=<Example [Beta]>
+Ex*=
+Example ?='
+    [ "$output" = "$expected" ] || { printf '%s\n' "$output"; return 1; }
+}
+
+@test "match_apps_by_name prints a backslash in an unmatched name as typed" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+apps_data=(
+	"1000|$HOME/Applications/TestApp.app|TestApp|com.example.TestApp|1.2 GB|1000000|1258291"
+)
+selected_apps=()
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name 'No\cMatch'
+echo "done"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"Warning: No application found matching 'No\\cMatch'"$'\n'"done"* ]]
 }
 
 @test "match_apps_by_name handles multiple app names" {
@@ -7446,6 +7568,8 @@ stop_uninstall_interactive_screen() { printf 'screen-restored\n'; }
 log_operation_session_end() { printf 'session-ended\n'; }
 cleanup_temp_files() { printf 'scratch-reclaimed\n'; }
 show_cursor() { :; }
+# A cancellation lands in an open session; cleanup ends only that one.
+log_operation_session_start uninstall
 kill -INT "$$"
 printf 'unexpected-continuation\n'
 EOF
@@ -7461,6 +7585,8 @@ stop_uninstall_interactive_screen() { printf 'screen-restored\n'; }
 log_operation_session_end() { printf 'session-ended\n'; }
 cleanup_temp_files() { printf 'scratch-reclaimed\n'; }
 show_cursor() { :; }
+# A cancellation lands in an open session; cleanup ends only that one.
+log_operation_session_start uninstall
 kill -TERM "$$"
 printf 'unexpected-continuation\n'
 EOF
@@ -7524,6 +7650,44 @@ EOF
     [[ "$output" == *"Matched 1 app(s)"* ]] || return 1
     [[ "$output" == *"BATCH_CALLED"* ]] || return 1
     [[ "$output" != *"Proceed with uninstallation"* ]]
+}
+
+@test "by-name uninstall keeps the same-named apps it skipped above the preview" {
+    for query in "Postman" "Postman Zed"; do
+        run env NO_COLOR=1 HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TERM="xterm-256color" \
+            QUERY="$query" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+log_operation_session_start() { :; }
+hide_cursor() { :; }
+show_cursor() { :; }
+clear_screen() { printf 'CLEARED\n'; }
+uninstall_abort() { printf 'ABORT:%s\n' "$*"; }
+scan_applications() { printf 'fixture\n' > "$HOME/apps.list"; printf '%s\n' "$HOME/apps.list"; }
+load_applications() {
+    apps_data=(
+        "1000|$HOME/Applications/Chrome Apps.localized/Postman.app|Postman|com.google.Chrome.app.Default-aaaa|2MB|Today|2048"
+        "1001|/Applications/Postman.app|Postman|com.postmanlabs.mac|323MB|Today|330752"
+        "1002|/Applications/Zed.app|Zed|dev.zed.Zed|186MB|Today|190464"
+    )
+}
+batch_uninstall_applications() { printf 'BATCH_CALLED\n'; }
+read -r -a words <<< "$QUERY"
+main "${words[@]}" < /dev/null
+EOF
+        if [[ "$query" == "Postman" ]]; then
+            [ "$status" -eq 1 ] || { echo "$query: $status $output"; return 1; }
+            [[ "$output" != *"No matching applications found."* ]] || { echo "$output"; return 1; }
+            [[ "$output" != *"BATCH_CALLED"* ]] || { echo "$output"; return 1; }
+        else
+            [ "$status" -eq 0 ] || { echo "$query: $status $output"; return 1; }
+            [[ "$output" == *"Matched 1 app(s)"* ]] || { echo "$output"; return 1; }
+            [[ "$output" == *"BATCH_CALLED"* ]] || { echo "$output"; return 1; }
+            [[ "$output" == *"matches 2 applications; skipping this name"*"Matched 1 app(s)"* ]] || { echo "$output"; return 1; }
+        fi
+        [[ "$output" == *"/Applications/Postman.app"* ]] || { echo "$output"; return 1; }
+        [[ "$output" != *"CLEARED"* ]] || { echo "$query: $output"; return 1; }
+    done
 }
 
 @test "by-name uninstall exits 1 when an app fails and 0 when none did" {

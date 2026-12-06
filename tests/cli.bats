@@ -707,6 +707,33 @@ EOF
 	[ "$status" -ne 0 ]
 }
 
+@test "disable_touchid empties a sudo_local that holds only the pam_tid line" {
+	pam_file="$HOME/pam_lone_line"
+	pam_local="$HOME/sudo_local_lone_line"
+	cat >"$pam_file" <<'EOF'
+# sudo: auth account password session
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+	# What `echo "auth sufficient pam_tid.so" | sudo tee /etc/pam.d/sudo_local`
+	# leaves: grep -v keeps no line, exits 1, and set -e stopped the command.
+	printf 'auth       sufficient     pam_tid.so\n' >"$pam_local"
+
+	fake_bin="$HOME/fake-bin-lone-line"
+	create_fake_utils "$fake_bin"
+
+	cp "$pam_file" "$pam_file.before"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Touch ID disabled"* ]] || { echo "$output"; return 1; }
+	[ -f "$pam_local" ] && [ ! -s "$pam_local" ] || { cat "$pam_local"; return 1; }
+	cmp -s "$pam_file" "$pam_file.before"
+}
+
 @test "touchid enable and disable each leave an operations.log row" {
 	pam_file="$HOME/pam_logged"
 	cat >"$pam_file" <<'EOF'
@@ -882,8 +909,54 @@ assert 'overview' in data, 'missing overview'
 assert 'entries' in data, 'missing entries'
 assert 'total_size' in data, 'missing total_size'
 assert 'total_files' in data, 'missing total_files'
+assert 'duration_ms' in data and isinstance(data['duration_ms'], int) and data['duration_ms'] >= 0, 'missing or invalid duration_ms'
 assert isinstance(data['entries'], list), 'entries is not a list'
 "
+}
+
+@test "mo analyze --json with multiple paths outputs JSONL" {
+	if [[ ! -x "${ANALYZE_BIN:-}" ]]; then
+		skip "analyze binary not available (go not installed?)"
+	fi
+
+	local dir_a="$HOME/analyze-multi-a"
+	local dir_b="$HOME/analyze-multi-b"
+	mkdir -p "$dir_a" "$dir_b"
+	printf 'hello' > "$dir_a/one.txt"
+	printf 'world!' > "$dir_b/two.txt"
+
+	run "$ANALYZE_BIN" --json "$dir_a" "$dir_b"
+	[ "$status" -eq 0 ]
+
+	printf '%s\n' "$output" | python3 -c "
+import sys, json
+lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+assert len(lines) == 2, f'expected 2 JSONL lines, got {len(lines)}'
+for line in lines:
+    rec = json.loads(line)
+    assert rec['overview'] is False
+    assert isinstance(rec['duration_ms'], int) and rec['duration_ms'] >= 0
+"
+}
+
+@test "mole fast-dispatches analyze --json without sourcing common.sh" {
+	local fake_root="$HOME/fast-dispatch-root"
+	mkdir -p "$fake_root/bin" "$fake_root/lib/core"
+	cp "$PROJECT_ROOT/mole" "$fake_root/mole"
+	chmod +x "$fake_root/mole"
+	cat > "$fake_root/lib/core/common.sh" << 'EOF'
+echo "ERROR: common.sh should not be sourced for analyze --json" >&2
+exit 99
+EOF
+	cat > "$fake_root/bin/analyze-go" << 'EOF'
+#!/bin/bash
+printf 'FAST:%s\n' "$*"
+EOF
+	chmod +x "$fake_root/bin/analyze-go"
+
+	run "$fake_root/mole" analyze --json /tmp /var
+	[ "$status" -eq 0 ]
+	[[ "$output" == "FAST:--json /tmp /var" ]]
 }
 
 @test "mo analyze --json entries contain required fields" {

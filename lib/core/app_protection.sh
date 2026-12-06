@@ -740,15 +740,24 @@ should_protect_path() {
         # (ms-playwright-go) are what Playwright launches, not caches.
         # Coursier keeps sbt's dependency store (v1) and the JDK that
         # `cs setup` points JAVA_HOME at (arc; jvm before Coursier 2.1).
+        # Cua Driver's daemon listens on cua-driver.sock here and records its
+        # pid beside it; its CLI finds the daemon by that socket, so sweeping
+        # the folder leaves a running daemon that `cua-driver status` reports
+        # as not running.
         # Zellij serializes every session (contract_version_N/session_info)
         # so an exited or crashed one can be resurrected, and keeps the
         # permissions the user granted each plugin in permissions.kdl.
+        # Docker's Secrets Engine listens on a socket here (engine.sock under
+        # Docker Desktop, daemon.sock standalone); its clients find it by
+        # that path, so sweeping the folder removes it while the engine runs.
         */library/caches/ms-playwright* | \
             */library/caches/camoufox | */library/caches/camoufox/* | \
             */library/caches/cypress | */library/caches/cypress/* | \
             */.cache/puppeteer | */.cache/puppeteer/* | \
             */library/caches/coursier | */library/caches/coursier/* | \
+            */library/caches/cua-driver | */library/caches/cua-driver/* | \
             */library/caches/org.zellij-contributors.zellij | */library/caches/org.zellij-contributors.zellij/* | \
+            */library/caches/docker-secrets-engine | */library/caches/docker-secrets-engine/* | \
             */library/caches/app.cotypist.cotypist | */library/caches/app.cotypist.cotypist/* | \
             */library/caches/com.displaylink.displaylinkuseragent | */library/caches/com.displaylink.displaylinkuseragent/* | \
             */library/caches/com.lasersoft-imaging.silverfast9 | */library/caches/com.lasersoft-imaging.silverfast9/* | \
@@ -1194,9 +1203,10 @@ _path_belongs_to_independent_cli() {
         # Standalone CLI tools shipped independently of a same-named GUI app:
         # never delete their dotdirs when uninstalling the GUI namesake.
         # Issue #993: uninstalling Claude.app wiped ~/.claude (Claude Code CLI),
-        # OpenCode.app wiped ~/.local/share/opencode. Case-insensitive APFS makes
-        # the collision worse. Add new GUI/CLI namesakes here.
-        claude | opencode | codex | gemini) ;;
+        # OpenCode.app wiped ~/.local/share/opencode. Kiro IDE shares ~/.kiro
+        # and XDG kiro folders with Kiro Crew and kiro-cli. Case-insensitive
+        # APFS makes the collision worse. Add new GUI/CLI namesakes here.
+        claude | opencode | codex | gemini | kiro) ;;
         *) return 1 ;;
     esac
 
