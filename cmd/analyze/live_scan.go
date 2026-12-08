@@ -469,19 +469,20 @@ func scanLiveTarget(ctx context.Context, target liveScanTarget, largeFileChan ch
 	switch target.kind {
 	case liveScanTargetHomeLibrary:
 		if cachePolicy == scanCacheReuse {
-			if cached, state, err := loadStoredOverviewMeasurement(target.path); err == nil && cached > 0 {
+			if cached, state, err := loadUnfilteredOverviewMeasurement(target.path); err == nil && cached > 0 {
 				return scanResult{TotalSize: cached, State: state}, nil
 			}
 		}
 	case liveScanTargetFoldedDirectory:
-		size, shared, err := measureFoldedDirWithLimiter(ctx, target.path, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
+		folded, err := measureFoldedDirWithLimiter(ctx, target.path, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
 		if ctx.Err() != nil {
 			return scanResult{}, ctx.Err()
 		}
 		return scanResult{
-			TotalSize:        size,
-			State:            measurementState(size, err),
-			hasSharedFiles:   shared,
+			TotalSize:        folded.size,
+			TotalFiles:       folded.files,
+			State:            measurementState(folded.size, err),
+			hasSharedFiles:   folded.hasShared,
 			transientFailure: isTransientFailure(err),
 		}, nil
 	}

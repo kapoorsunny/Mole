@@ -2,7 +2,11 @@
 # Cache Cleanup Module
 set -euo pipefail
 
-_MOLE_CACHES_MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_MOLE_CACHES_MODULE_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 _MOLE_CACHES_MODULE_PATH="$_MOLE_CACHES_MODULE_DIR/${BASH_SOURCE[0]##*/}"
 # shellcheck disable=SC1091
 source "$_MOLE_CACHES_MODULE_DIR/purge_shared.sh"
@@ -286,7 +290,7 @@ project_cache_has_indicators() {
     done
     find_args+=(")" "-print" "-quit")
 
-    run_with_timeout "$indicator_timeout" find "${find_args[@]}" 2> /dev/null | grep -q .
+    run_with_timeout "$indicator_timeout" find "${find_args[@]}" 2> /dev/null | grep . > /dev/null
 }
 
 # Discover candidate project roots without scanning the whole home directory.

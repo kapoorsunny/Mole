@@ -720,17 +720,18 @@ clean_pnpm_stores() {
     local pruned_any=false
     local pnpm_bin store_path store_identity
     for pnpm_bin in "${pnpm_bins[@]}"; do
-        # Corepack may download without prompting. Allow installed versions only.
-        if ! COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout \
-            "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$pnpm_bin" --version > /dev/null 2>&1; then
+        start_section_spinner "Checking pnpm store path..."
+        # Corepack may download without prompting; query store path directly
+        # under offline settings rather than paying an extra Node startup for --version.
+        local store_rc=0
+        store_path=$(COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout \
+            "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$pnpm_bin" store path 2> /dev/null) || store_rc=$?
+        stop_section_spinner
+        mole_rc_signal "$store_rc" && return "$store_rc"
+        if [[ $store_rc -ne 0 ]]; then
             debug_log "Skipping unusable pnpm binary: $pnpm_bin"
             continue
         fi
-
-        start_section_spinner "Checking pnpm store path..."
-        store_path=$(COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 run_with_timeout \
-            "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$pnpm_bin" store path 2> /dev/null) || store_path=""
-        stop_section_spinner
 
         if ! is_safe_pnpm_store_path "$store_path"; then
             debug_log "Rejecting unsafe or empty pnpm store path from $pnpm_bin: ${store_path:-<empty>}"
@@ -3587,39 +3588,41 @@ clean_dev_mobile() {
                     printf '%s\n' "$unavailable_devices_output" |
                         command sed -nE 's/.*\(([0-9A-Fa-f-]{36})\).*\(unavailable.*/\1/p' || true
                 )
+                local -a unavailable_sizes_kb=() unavailable_sizes_known=()
                 if [[ ${#unavailable_udids[@]} -gt 0 ]]; then
-                    local udid
+                    local udid idx=0
                     for udid in "${unavailable_udids[@]}"; do
                         local simulator_device_path="$HOME/Library/Developer/CoreSimulator/Devices/$udid"
+                        local simulator_size_kb="" size_known="true" size_rc=0
                         if [[ -d "$simulator_device_path" ]]; then
-                            local simulator_size_kb=""
-                            local size_rc=0
                             simulator_size_kb=$(get_path_size_kb "$simulator_device_path" "" readable) || size_rc=$?
                             mole_item_size_continues "$size_rc" || return $?
-                            [[ $size_rc -eq 0 && "$simulator_size_kb" =~ ^[0-9]+$ ]] || simulator_size_kb=0
+                            if [[ $size_rc -ne 0 || ! "$simulator_size_kb" =~ ^[0-9]+$ ]]; then
+                                simulator_size_kb=0
+                                size_known="false"
+                            fi
                             unavailable_size_kb=$((unavailable_size_kb + simulator_size_kb))
+                        else
+                            simulator_size_kb=0
+                            size_known="false"
                         fi
+                        unavailable_sizes_kb[idx]="$simulator_size_kb"
+                        unavailable_sizes_known[idx]="$size_known"
+                        idx=$((idx + 1))
                     done
                 fi
                 unavailable_size_human=$(bytes_to_human "$((unavailable_size_kb * 1024))")
 
                 if [[ "$DRY_RUN" == "true" ]]; then
                     if ((unavailable_before > 0)); then
+                        local idx=0
                         for unavailable_udid in "${unavailable_udids[@]}"; do
                             local unavailable_path="$HOME/Library/Developer/CoreSimulator/Devices/$unavailable_udid"
-                            [[ -d "$unavailable_path" ]] || continue
-                            local unavailable_path_size_kb
-                            size_rc=0
-                            unavailable_path_size_kb=$(get_path_size_kb "$unavailable_path" "" readable 2> /dev/null) || size_rc=$?
-                            mole_item_size_continues "$size_rc" || return $?
-                            local unavailable_size_known=true
-                            [[ $size_rc -eq 0 && "$unavailable_path_size_kb" =~ ^[0-9]+$ ]] || {
-                                unavailable_path_size_kb=0
-                                unavailable_size_known=false
-                            }
-                            if declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
-                                record_dry_run_cleanup_target "$unavailable_path" "$unavailable_path_size_kb" 1 "$unavailable_size_known" || true
+                            if [[ -d "$unavailable_path" ]] && declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
+                                record_dry_run_cleanup_target "$unavailable_path" \
+                                    "${unavailable_sizes_kb[$idx]:-0}" 1 "${unavailable_sizes_known[$idx]:-false}" || true
                             fi
+                            idx=$((idx + 1))
                         done
                         stop_section_spinner
                         echo -e "  ${YELLOW}${ICON_DRY_RUN}${NC} Xcode unavailable simulators · would clean ${unavailable_before}, ${unavailable_size_human}"
@@ -3680,13 +3683,13 @@ clean_dev_mobile() {
                             # simctl reports a macOS privacy refusal as "You don't
                             # have permission" / "Operation not permitted" (NSCocoa
                             # 513), never as "permission denied".
-                            if echo "$delete_output" | grep -qi "permission denied\|have permission\|operation not permitted"; then
+                            if grep -qi "permission denied\|have permission\|operation not permitted" <<< "$delete_output"; then
                                 error_hint=" (macOS denied access)"
-                            elif echo "$delete_output" | grep -qi "in use\|busy"; then
+                            elif grep -qi "in use\|busy" <<< "$delete_output"; then
                                 error_hint=" (device in use)"
-                            elif echo "$delete_output" | grep -qi "unable to boot\|failed to boot"; then
+                            elif grep -qi "unable to boot\|failed to boot" <<< "$delete_output"; then
                                 error_hint=" (boot failure)"
-                            elif echo "$delete_output" | grep -qi "service"; then
+                            elif grep -qi "service" <<< "$delete_output"; then
                                 error_hint=" (CoreSimulator service issue)"
                             fi
 
@@ -4796,8 +4799,20 @@ clean_dev_automation_browsers() {
         done
     fi
 
+    # A test that reaches this step without stubbing it would signal real host
+    # processes, so test mode keeps the signal path shut unless the test opts
+    # in (its kill is then a recording stub). It still shows the preview row,
+    # so a MOLE_TEST_NO_AUTH repro on a real Mac sees what a real run would do.
+    local preview_only="$DRY_RUN"
+    if [[ ${#leaked_processes[@]} -gt 0 && "$DRY_RUN" != "true" ]] &&
+        [[ "${MOLE_TEST_MODE:-0}" == "1" || "${MOLE_TEST_NO_AUTH:-0}" == "1" ]] &&
+        [[ "${MOLE_TEST_ALLOW_PROCESS_SIGNALS:-0}" != "1" ]]; then
+        debug_log "Leaked automation browsers: test mode, ${#leaked_processes[@]} processes left unsignalled"
+        preview_only=true
+    fi
+
     if [[ ${#leaked_processes[@]} -gt 0 ]]; then
-        if [[ "$DRY_RUN" == "true" ]]; then
+        if [[ "$preview_only" == "true" ]]; then
             echo -e "  ${YELLOW}${ICON_DRY_RUN}${NC} Leaked automation browsers · would stop ${#leaked_processes[@]} processes ${YELLOW}dry${NC}"
         else
             local stopped=0
@@ -4853,29 +4868,29 @@ clean_dev_automation_browsers() {
 # A candidate needs three facts, never age alone:
 #   1. ppid 1 and the current user's uid: the launching shell or agent is gone;
 #   2. a known dev-server or emulator command line (the awk table below);
-#   3. an abandoned working directory:
-#      - folder deleted (stat reports ENOENT/ENOTDIR or a different inode; an
-#        unreadable/EPERM path is unknown and never treated as deleted): safe
-#        to stop after re-verifying pid + lstart + cwd at kill time, with
-#        TERM-then-KILL (and "would stop" in dry runs);
-#      - agent worktree, temp folder, or go-build temp binary: report only via
-#        mole_review_row, never signalled, since a user may still be using it.
-# A server run from an ordinary project folder is never reported or stopped.
+#   3. an abandoned working directory: folder deleted (stat reports ENOENT or
+#      ENOTDIR, or a different inode), agent worktree, temp folder, or
+#      go-build temp binary.
+# Every candidate is one mole_review_row and nothing is signalled, in dry runs
+# and real runs alike (maintainer 2026-12-08: mo clean stops no process other
+# than leaked automation browsers), so nothing reaches operations.log.
+# An unreadable/EPERM path, a stat that times out, and a missing folder under
+# /Volumes (an unmounted share answers ENOENT too) are unknown, never deleted.
+# A ps or lsof timeout skips the whole report and a stat timeout skips only
+# that process, neither cancelling mo clean; a signal still cancels.
+# A server run from an ordinary project folder is never reported.
 # The one-hour floor keeps the scan off a process mid-handoff between parents.
 # adb's fork-server is ppid 1 for its whole normal life, so it is not a target.
 #
 # stdin: ps -Ao pid=,ppid=,uid=,etime=,rss=,lstart=,command= -ww
-# stdout: pid|rss_kb|etime|lstart|label|command
+# stdout: pid|rss_kb|etime|label|command
 _orphan_dev_server_records() {
     local uid="$1"
-    local wanted_pid="${2:-}"
-    awk -v uid="$uid" -v wanted_pid="$wanted_pid" '
+    awk -v uid="$uid" '
         NF < 11 { next }
         $1 !~ /^[0-9]+$/ || $2 != 1 || $3 != uid { next }
-        wanted_pid != "" && $1 != wanted_pid { next }
         $4 !~ /-/ && $4 !~ /^[0-9]+:[0-9][0-9]:[0-9][0-9]$/ { next }
         {
-            lstart = $6 " " $7 " " $8 " " $9 " " $10
             command = $11
             for (i = 12; i <= NF; i++) command = command " " $i
             label = ""
@@ -4888,7 +4903,7 @@ _orphan_dev_server_records() {
             else if (command ~ /(^|\/)tilt up( |$)/) label = "tilt up"
             else if (command ~ /qemu-system-[A-Za-z0-9_]+ .*-no-window|(^|\/)emulator[0-9]* .*-no-window/) label = "headless emulator"
             if (label == "") next
-            print $1 "|" $5 "|" $4 "|" lstart "|" label "|" command
+            print $1 "|" $5 "|" $4 "|" label "|" command
         }'
 }
 
@@ -4900,29 +4915,125 @@ _orphan_dev_server_cwds() {
         /^n\// && pid != "" { print pid "|" inode "|" substr($0, 2) }'
 }
 
-# Prints why a cwd counts as abandoned, or nothing when it does not.
-# Uses stat under LC_ALL=C rather than `[[ ! -d ]]` so TCC/EPERM errors stay
-# unknown instead of being misread as "folder deleted".
-_orphan_dev_server_cwd_reason() {
-    local cwd="$1" inode="$2" command="$3"
-    [[ "$cwd" == /* ]] || return 1
+# Decode LC_ALL=C lsof -F n escape sequences (\xHH, \\, \n, \r, \t, \b, \f) into
+# _ORPHAN_DEV_SERVER_UNESCAPE_REPLY in pure Bash without forks or newline stripping.
+_ORPHAN_DEV_SERVER_UNESCAPE_REPLY=""
+_orphan_dev_server_unescape_lsof_path() {
+    local raw="$1"
+    _ORPHAN_DEV_SERVER_UNESCAPE_REPLY="$raw"
+    [[ "$raw" == *\\* ]] || return 0
 
-    local stat_out="" stat_rc=0
-    stat_out=$(LC_ALL=C "$STAT_BSD" -f %i "$cwd" 2>&1) || stat_rc=$?
-    if [[ $stat_rc -ne 0 ]]; then
-        case "$stat_out" in
-            *"No such file or directory"* | *"Not a directory"*)
-                echo "folder deleted"
-                return 0
+    local LC_ALL=C
+    local out="" rest="$raw" prefix="" next="" hex="" byte=""
+    while [[ "$rest" == *\\* ]]; do
+        prefix="${rest%%\\*}"
+        out+="$prefix"
+        rest="${rest#*\\}"
+        if [[ -z "$rest" ]]; then
+            out+="\\"
+            break
+        fi
+        next="${rest:0:1}"
+        case "$next" in
+            \\)
+                out+="\\"
+                rest="${rest:1}"
+                ;;
+            n)
+                out+=$'\n'
+                rest="${rest:1}"
+                ;;
+            r)
+                out+=$'\r'
+                rest="${rest:1}"
+                ;;
+            t)
+                out+=$'\t'
+                rest="${rest:1}"
+                ;;
+            b)
+                out+=$'\b'
+                rest="${rest:1}"
+                ;;
+            f)
+                out+=$'\f'
+                rest="${rest:1}"
+                ;;
+            x)
+                hex="${rest:1:2}"
+                if [[ ${#hex} -eq 2 && "$hex" == [0-9A-Fa-f][0-9A-Fa-f] && "$hex" != "00" ]]; then
+                    printf -v byte '%b' "\\x$hex"
+                    out+="$byte"
+                    rest="${rest:3}"
+                else
+                    out+='\x'
+                    rest="${rest:1}"
+                fi
                 ;;
             *)
-                return 1
+                out+="\\${next}"
+                rest="${rest:1}"
                 ;;
         esac
+    done
+    out+="$rest"
+    _ORPHAN_DEV_SERVER_UNESCAPE_REPLY="$out"
+}
+
+# macOS lsof renders ASCII control bytes (0x01-0x1f, other than \b/\f/\n/\r/\t)
+# in caret notation (^A..^_, including ^[ for ESC and ^\ for FS), colliding with
+# literal ^X names so a missing or mismatched inode cannot prove deletion.
+_orphan_dev_server_has_caret_escape() {
+    local LC_ALL=C
+    local rest="$1" next=""
+    [[ "$rest" == *^* ]] || return 1
+    while [[ "$rest" == *^* ]]; do
+        rest="${rest#*^}"
+        [[ -n "$rest" ]] || return 1
+        next="${rest:0:1}"
+        case "$next" in
+            [A-Z] | '@' | '[' | "\\" | ']' | '^' | '_' | '?') return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Prints why a cwd counts as abandoned and returns 0; returns 1 when it does
+# not or the answer is unknown, and a signal status unchanged.
+# Uses a bounded stat under LC_ALL=C rather than `[[ ! -d ]]` so TCC/EPERM
+# errors and a hung network mount stay unknown instead of reading as deleted.
+_orphan_dev_server_cwd_reason() {
+    local cwd="$1" inode="$2" command="$3" raw_cwd="${4:-$1}"
+    [[ "$cwd" == /* ]] || return 1
+
+    local stat_out="" stat_rc=0 deleted=false caret_ambiguous=false
+    if _orphan_dev_server_has_caret_escape "$cwd" ||
+        _orphan_dev_server_has_caret_escape "$raw_cwd"; then
+        caret_ambiguous=true
     fi
-    if [[ -n "$inode" && "$stat_out" =~ ^[0-9]+$ && "$inode" != "$stat_out" ]]; then
+    stat_out=$(LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+        "$STAT_BSD" -f %i "$cwd" 2>&1) || stat_rc=$?
+    if mole_rc_signal "$stat_rc"; then
+        return "$stat_rc"
+    elif [[ $stat_rc -ne 0 ]]; then
+        case "$stat_out" in
+            *"No such file or directory"* | *"Not a directory"*) deleted=true ;;
+            *) return 1 ;;
+        esac
+    elif [[ -n "$inode" && "$stat_out" =~ ^[0-9]+$ && "$inode" != "$stat_out" ]]; then
+        deleted=true
+    fi
+    if [[ "$deleted" == "true" ]]; then
+        # An unmounted or remounted share looks the same as a deleted folder.
+        [[ "$cwd" == /Volumes/* ]] && return 1
+        [[ "$caret_ambiguous" == "true" ]] && return 1
         echo "folder deleted"
         return 0
+    fi
+    if [[ "$caret_ambiguous" == "true" ]]; then
+        # A caret-notation path collides with literal ^X siblings; require a
+        # confirmed matching inode before trusting the path for any classification.
+        [[ -n "$inode" && "$stat_out" =~ ^[0-9]+$ && "$inode" == "$stat_out" ]] || return 1
     fi
     case "$cwd/" in
         "$HOME"/.t3/worktrees/* | "$HOME"/.codex/worktrees/* | */.claude/worktrees/*)
@@ -4945,55 +5056,13 @@ _orphan_dev_server_cwd_reason() {
     return 1
 }
 
-# Re-verify pid, lstart, command, and deleted-folder cwd before signalling so
-# PID reuse or a recreated directory can never stop an unrelated process.
-_orphan_dev_server_matches_deleted_record() {
-    local pid="$1" expected_start="$2" uid="$3"
-    [[ "$pid" =~ ^[0-9]+$ && -n "$expected_start" ]] || return 1
-
-    local process_row="" ps_rc=0
-    process_row=$(LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
-        ps -p "$pid" -o pid=,ppid=,uid=,etime=,rss=,lstart=,command= -ww 2> /dev/null) || ps_rc=$?
-    if mole_rc_timeout_or_signal "$ps_rc"; then
-        return "$ps_rc"
-    fi
-    [[ $ps_rc -eq 0 && -n "$process_row" ]] || return 1
-
-    local current_record=""
-    current_record=$(printf '%s\n' "$process_row" | _orphan_dev_server_records "$uid" "$pid") || return 1
-    [[ -n "$current_record" ]] || return 1
-    local rest="${current_record#*|}"
-    rest="${rest#*|}"
-    rest="${rest#*|}"
-    local current_start="${rest%%|*}"
-    [[ "$current_start" == "$expected_start" ]] || return 1
-    rest="${rest#*|}"
-    local current_command="${rest#*|}"
-
-    local cwd_rows="" lsof_rc=0
-    cwd_rows=$(LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
-        lsof -a -d cwd -p "$pid" -Fpin 2> /dev/null) || lsof_rc=$?
-    if mole_rc_timeout_or_signal "$lsof_rc"; then
-        return "$lsof_rc"
-    fi
-    [[ -n "$cwd_rows" ]] || return 1
-
-    local cwd_row=""
-    cwd_row=$(printf '%s\n' "$cwd_rows" | _orphan_dev_server_cwds | head -n 1)
-    [[ -n "$cwd_row" ]] || return 1
-    local inode="${cwd_row#*|}"
-    local cwd="${inode#*|}"
-    inode="${inode%%|*}"
-    local reason=""
-    reason=$(_orphan_dev_server_cwd_reason "$cwd" "$inode" "$current_command") || return 1
-    [[ "$reason" == "folder deleted" ]]
-}
-
 clean_dev_orphan_servers() {
     local process_rows="" ps_rc=0
     process_rows=$(LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
         ps -Ao pid=,ppid=,uid=,etime=,rss=,lstart=,command= -ww 2> /dev/null) || ps_rc=$?
-    if mole_rc_timeout_or_signal "$ps_rc"; then
+    # Read-only probe: a timeout is unknown and skips the report, a signal
+    # still cancels the run.
+    if mole_rc_signal "$ps_rc"; then
         return "$ps_rc"
     fi
     [[ $ps_rc -eq 0 && -n "$process_rows" ]] || return 0
@@ -5011,31 +5080,29 @@ clean_dev_orphan_servers() {
 
     # One lsof call for every candidate. lsof exits 1 when one of the PIDs
     # exited meanwhile, so its status is not trusted, only its records: a
-    # process with no cwd record is unknown and stays untouched.
+    # process with no cwd record is unknown and stays unreported. A timed-out
+    # lsof may have printed a cut-off path, so its records are dropped.
     local cwd_rows="" lsof_rc=0
     cwd_rows=$(LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
         lsof -a -d cwd -p "$pid_list" -Fpin 2> /dev/null) || lsof_rc=$?
-    if mole_rc_timeout_or_signal "$lsof_rc"; then
+    if mole_rc_signal "$lsof_rc"; then
         return "$lsof_rc"
     fi
+    mole_rc_timeout "$lsof_rc" && return 0
     [[ -n "$cwd_rows" ]] || return 0
 
     local parsed_cwds=""
     parsed_cwds=$(printf '%s\n' "$cwd_rows" | _orphan_dev_server_cwds)
     [[ -n "$parsed_cwds" ]] || return 0
 
-    local -a stop_candidates=()
     local -a review_rows=()
-    local stop_rss_kb=0
-    local rest pid rss_kb etime lstart label command cwd_row cwd inode reason age
+    local rest pid rss_kb etime label command cwd_row raw_cwd cwd inode reason reason_rc age
     for record in "${records[@]}"; do
         pid="${record%%|*}"
         rest="${record#*|}"
         rss_kb="${rest%%|*}"
         rest="${rest#*|}"
         etime="${rest%%|*}"
-        rest="${rest#*|}"
-        lstart="${rest%%|*}"
         rest="${rest#*|}"
         label="${rest%%|*}"
         command="${rest#*|}"
@@ -5046,108 +5113,49 @@ clean_dev_orphan_servers() {
         done <<< "$parsed_cwds"
         [[ -n "$cwd_row" ]] || continue
         inode="${cwd_row#*|}"
-        cwd="${inode#*|}"
+        raw_cwd="${inode#*|}"
         inode="${inode%%|*}"
-        reason=$(_orphan_dev_server_cwd_reason "$cwd" "$inode" "$command") || continue
-        [[ "$rss_kb" =~ ^[0-9]+$ ]] || rss_kb=0
-        if [[ "$reason" == "folder deleted" ]]; then
-            stop_candidates+=("${pid}|${lstart}|${rss_kb}|${label}")
-            stop_rss_kb=$((stop_rss_kb + rss_kb))
-        else
-            # ps etime: dd-hh:mm:ss or hh:mm:ss; show the largest unit only.
-            if [[ "$etime" == *-* ]]; then
-                age="$((10#${etime%%-*}))d"
-            else
-                age="$((10#${etime%%:*}))h"
-            fi
-            review_rows+=("${label}|${cwd}|${rss_kb}|${pid}|${age}|${reason}")
+        _orphan_dev_server_unescape_lsof_path "$raw_cwd"
+        cwd="$_ORPHAN_DEV_SERVER_UNESCAPE_REPLY"
+        reason_rc=0
+        reason=$(_orphan_dev_server_cwd_reason "$cwd" "$inode" "$command" "$raw_cwd") || reason_rc=$?
+        if mole_rc_signal "$reason_rc"; then
+            return "$reason_rc"
         fi
+        [[ $reason_rc -eq 0 && -n "$reason" ]] || continue
+        [[ "$rss_kb" =~ ^[0-9]+$ ]] || rss_kb=0
+        # ps etime: dd-hh:mm:ss or hh:mm:ss; show the largest unit only.
+        if [[ "$etime" == *-* ]]; then
+            age="$((10#${etime%%-*}))d"
+        else
+            age="$((10#${etime%%:*}))h"
+        fi
+        review_rows+=("${label}|${rss_kb}|${pid}|${age}|${reason}|${cwd}")
     done
 
-    local activity=0
-    if [[ ${#stop_candidates[@]} -gt 0 ]]; then
-        stop_section_spinner 2> /dev/null || true
-        if [[ "$DRY_RUN" == "true" ]]; then
-            local dry_noun="processes"
-            [[ ${#stop_candidates[@]} -eq 1 ]] && dry_noun="process"
-            local dry_mem=""
-            [[ $stop_rss_kb -gt 0 ]] && dry_mem=", $(bytes_to_human "$((stop_rss_kb * 1024))") RAM"
-            echo -e "  ${YELLOW}${ICON_DRY_RUN}${NC} Orphaned dev servers · would stop ${#stop_candidates[@]} ${dry_noun}${dry_mem} ${YELLOW}dry${NC}"
-            activity=1
-        else
-            local stopped=0 stopped_rss_kb=0
-            local -a term_processes=()
-            local candidate match_rc
-            for candidate in "${stop_candidates[@]}"; do
-                pid="${candidate%%|*}"
-                rest="${candidate#*|}"
-                lstart="${rest%%|*}"
-                rest="${rest#*|}"
-                rss_kb="${rest%%|*}"
-                label="${rest#*|}"
-                match_rc=0
-                _orphan_dev_server_matches_deleted_record "$pid" "$lstart" "$uid" || match_rc=$?
-                if mole_rc_timeout_or_signal "$match_rc"; then
-                    return "$match_rc"
-                elif [[ $match_rc -ne 0 ]]; then
-                    continue
-                fi
-                if kill -TERM "$pid" 2> /dev/null; then
-                    stopped=$((stopped + 1))
-                    stopped_rss_kb=$((stopped_rss_kb + rss_kb))
-                    term_processes+=("${pid}|${lstart}")
-                    if declare -f log_operation > /dev/null 2>&1; then
-                        log_operation "clean" "REMOVED" "pid:${pid}:${label}" "orphaned dev server (folder deleted)"
-                    fi
-                fi
-            done
-            if [[ ${#term_processes[@]} -gt 0 ]]; then
-                sleep 1
-                for candidate in "${term_processes[@]}"; do
-                    pid="${candidate%%|*}"
-                    lstart="${candidate#*|}"
-                    match_rc=0
-                    _orphan_dev_server_matches_deleted_record "$pid" "$lstart" "$uid" || match_rc=$?
-                    if mole_rc_timeout_or_signal "$match_rc"; then
-                        return "$match_rc"
-                    elif [[ $match_rc -eq 0 ]]; then
-                        kill -9 "$pid" 2> /dev/null || true
-                    fi
-                done
-            fi
-            if [[ $stopped -gt 0 ]]; then
-                local stop_noun="processes"
-                [[ $stopped -eq 1 ]] && stop_noun="process"
-                local stop_mem=""
-                [[ $stopped_rss_kb -gt 0 ]] && stop_mem=", $(bytes_to_human "$((stopped_rss_kb * 1024))") RAM"
-                echo -e "  ${GREEN}${ICON_SUCCESS}${NC} Orphaned dev servers · stopped ${stopped} ${stop_noun}${stop_mem}"
-                activity=1
-            fi
+    [[ ${#review_rows[@]} -gt 0 ]] || return 0
+    stop_section_spinner 2> /dev/null || true
+    local row display_cwd
+    for row in "${review_rows[@]}"; do
+        label="${row%%|*}"
+        rest="${row#*|}"
+        rss_kb="${rest%%|*}"
+        rest="${rest#*|}"
+        pid="${rest%%|*}"
+        rest="${rest#*|}"
+        age="${rest%%|*}"
+        rest="${rest#*|}"
+        reason="${rest%%|*}"
+        cwd="${rest#*|}"
+        display_cwd="$cwd"
+        if ! is_ansi_supported 2> /dev/null; then
+            mole_terminal_safe_text_into display_cwd "$display_cwd"
         fi
-    fi
-
-    if [[ ${#review_rows[@]} -gt 0 ]]; then
-        stop_section_spinner 2> /dev/null || true
-        local row
-        for row in "${review_rows[@]}"; do
-            label="${row%%|*}"
-            rest="${row#*|}"
-            cwd="${rest%%|*}"
-            rest="${rest#*|}"
-            rss_kb="${rest%%|*}"
-            rest="${rest#*|}"
-            pid="${rest%%|*}"
-            rest="${rest#*|}"
-            age="${rest%%|*}"
-            reason="${rest#*|}"
-            mole_review_row "Orphaned ${label}" "$cwd" \
-                "$(bytes_to_human "$((rss_kb * 1024))")" \
-                "pid ${pid} · ${age} · ${reason}"
-            activity=1
-        done
-    fi
-
-    [[ $activity -gt 0 ]] && note_activity
+        mole_review_row "Orphaned ${label}" "$display_cwd" \
+            "$(bytes_to_human "$((rss_kb * 1024))")" \
+            "pid ${pid} · ${age} · ${reason}"
+    done
+    note_activity
     return 0
 }
 

@@ -21,7 +21,13 @@ readonly MOLE_ERR_OWNER_UNVERIFIED=16
 readonly MOLE_ERR_APP_REAPPEARED=17
 
 # Ensure dependencies are loaded
-_MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${_MOLE_CORE_DIR:-}" ]]; then
+    _mole_src="${BASH_SOURCE[0]}"
+    _mole_dir="${_mole_src%/*}"
+    [[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+    _MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+    unset _mole_src _mole_dir
+fi
 if [[ -z "${MOLE_BASE_LOADED:-}" ]]; then
     # shellcheck source=lib/core/base.sh
     source "$_MOLE_CORE_DIR/base.sh"
@@ -988,6 +994,17 @@ _mole_should_refuse_live_user_cache_path() {
     _mole_user_cache_scope "$path" scope || return 1
     local owner="${scope%%|*}"
     local scope_type="${scope#*|}"
+
+    # When complete lsof visibility is already memoized as unknown, a container
+    # cache handle probe cannot prove idleness, so skip rebuilding the process
+    # table for an existing target that is already guaranteed to be retained.
+    # Never probe _mole_complete_lsof_mode here so its memoization ordering stays intact.
+    if [[ -e "$path" && "$scope_type" == "container" &&
+        "${_MOLE_DEFER_CONTAINER_HANDLE_PROBE:-false}" != "true" &&
+        "${_MOLE_COMPLETE_LSOF_MODE:-}" == "unknown" ]]; then
+        debug_log "Container cache handle not conclusively idle, keep: $path"
+        return 0
+    fi
 
     local process_state=0
     _mole_user_cache_owner_process_state "$owner" || process_state=$?
@@ -3558,6 +3575,10 @@ _mole_delete_log() {
     local target="$4"
 
     local log_file="${MOLE_DELETE_LOG:-$HOME/Library/Logs/mole/deletions.log}"
+    if [[ -L "$log_file" ]]; then
+        _mole_warn_log_broken "symlink: $log_file"
+        return 0
+    fi
     local log_dir
     log_dir="${log_file%/*}"
     [[ "$log_dir" != "$log_file" ]] || log_dir="."
@@ -3571,6 +3592,15 @@ _mole_delete_log() {
         return 0
     fi
 
+    # Rotate and restrict permissions once per deletions log path, including
+    # custom MOLE_DELETE_LOG overrides set after rotate_log_once ran.
+    if [[ "${_MOLE_DELETE_LOG_ROTATED_PATH:-}" != "$log_file" ]]; then
+        if [[ -e "$log_file" || -e "${log_file}.old" ]]; then
+            _mole_rotate_audit_log "$log_file" "$OPLOG_MAX_SIZE_DEFAULT"
+        fi
+        export _MOLE_DELETE_LOG_ROTATED_PATH="$log_file"
+    fi
+
     local ts
     ts=$(date '+%Y-%m-%dT%H:%M:%S%z' 2> /dev/null || echo "unknown")
 
@@ -3578,9 +3608,9 @@ _mole_delete_log() {
     _mole_escape_log_value size_kb "$size_kb"
     _mole_escape_log_value status "$status"
     _mole_escape_log_value target "$target"
-    if ! printf '%s\t%s\t%s\t%s\t%s\n' \
-        "$ts" "$mode" "$size_kb" "$status" "$target" \
-        >> "$log_file" 2> /dev/null; then
+    local log_line
+    printf -v log_line '%s\t%s\t%s\t%s\t%s' "$ts" "$mode" "$size_kb" "$status" "$target"
+    if ! _mole_append_private_lines "$log_file" "$log_line"; then
         _mole_warn_log_broken "write to: $log_file"
     fi
 }

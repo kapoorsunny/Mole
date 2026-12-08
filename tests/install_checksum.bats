@@ -1281,6 +1281,24 @@ EOF
 	[ "$status" -eq 0 ]
 }
 
+@test "write_install_channel_metadata rewrites the receipt when noclobber is inherited" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SHELLOPTS=noclobber /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+CONFIG_DIR="$HOME/config"
+mkdir -p "$CONFIG_DIR"
+printf 'CHANNEL=nightly\nCOMMIT_HASH=old\n' >| "$CONFIG_DIR/install_channel"
+
+write_install_channel_metadata "stable" "" "update-123-456-789"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -qx 'CHANNEL=stable' "$HOME/config/install_channel" || { cat "$HOME/config/install_channel"; return 1; }
+	grep -qx 'INSTALL_RECEIPT=update-123-456-789' "$HOME/config/install_channel" || { cat "$HOME/config/install_channel"; return 1; }
+	! grep -q '^COMMIT_HASH=' "$HOME/config/install_channel" || { cat "$HOME/config/install_channel"; return 1; }
+	! ls "$HOME/config"/install_channel.?????? > /dev/null 2>&1 || { ls "$HOME/config"; return 1; }
+}
+
 @test "main source archives are pinned when a commit is known" {
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1801,6 +1819,311 @@ EOF
 	[[ "$output" == *"Homebrew"* ]] || return 1
 	[[ "$output" == *"brew uninstall --force mole"* ]] || return 1
 	[[ "$output" != *"BREW_CALLED"* ]]
+}
+
+@test "installer update leaves a Homebrew Mole it did not invoke alone" {
+	# `mo update` from a manual copy runs install.sh --update with that copy's
+	# directory as --prefix. A keg beside it must stay untouched whichever copy
+	# comes first in PATH: handing the run to update_via_homebrew ran brew update
+	# and brew upgrade mole on the keg.
+	local layout trace
+	for layout in manual-first brew-first; do
+		trace="$HOME/brew-update-$layout.calls"
+		run_installer_update_beside_keg "$layout" "$trace"
+		[ "$status" -eq 0 ] || {
+			echo "$layout: $output"
+			return 1
+		}
+		# Only the manual-first layout makes check_requirements report the keg.
+		if [[ "$layout" == manual-first ]]; then
+			[[ "$output" == *"brew uninstall --force mole"* ]] || {
+				echo "$layout: $output"
+				return 1
+			}
+		fi
+		[[ "$output" == *"Already on latest version, 1.0.0"* ]] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ ! -s "$trace" ]] || {
+			echo "$layout: brew ran: $(tr '\n' ';' < "$trace")"
+			return 1
+		}
+	done
+
+	# Without the launcher this run would write in the target, the keg still
+	# updates through Homebrew: the keg's own launcher file, an unrelated file
+	# named mole, a stale launcher pinned to a removed keg (#1488), or a link to
+	# the manual launcher, which install_files would replace with a file.
+	for layout in keg-prefix foreign-mole stale-brew-launcher linked-launcher; do
+		trace="$HOME/brew-update-$layout.calls"
+		run_installer_update_beside_keg "$layout" "$trace"
+		[ "$status" -eq 0 ] || {
+			echo "$layout: $output"
+			return 1
+		}
+		grep -qx 'upgrade mole' "$trace" || {
+			echo "$layout: no brew upgrade: $output"
+			return 1
+		}
+	done
+}
+
+@test "installer allows manual reinstall beside a Homebrew keg when install dir holds the pinned launcher" {
+	# Reinstall paths (mo update --force, --nightly, nightly->stable, repair,
+	# fallback, self-heal) invoke install.sh with ACTION=install plus --prefix
+	# and --config. When Homebrew's mole precedes the manual copy in PATH,
+	# check_requirements must allow reinstalling the pinned manual copy while
+	# still refusing empty, foreign, or Homebrew-owned target directories.
+	local layout trace
+	for layout in pinned-manual legacy-double-quoted; do
+		trace="$HOME/brew-reinstall-$layout.calls"
+		run_installer_check_beside_keg "$layout" "$trace"
+		[ "$status" -eq 0 ] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ "$output" == *"CHECK_PASSED=yes"* ]] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ "$output" != *"Mole is installed via Homebrew"* ]] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ ! -s "$trace" ]] || {
+			echo "$layout: brew ran: $(tr '\n' ';' < "$trace")"
+			return 1
+		}
+	done
+
+	for layout in empty foreign-mole foreign-pinned foreign-double-quoted keg-prefix keg-pinned keg-symlinked-dir keg-config-pinned brew-bin stale-brew-launcher linked-launcher; do
+		trace="$HOME/brew-reinstall-$layout.calls"
+		run_installer_check_beside_keg "$layout" "$trace"
+		[ "$status" -eq 1 ] || {
+			echo "$layout: expected exit 1, got $status: $output"
+			return 1
+		}
+		[[ "$output" == *"Mole is installed via Homebrew"* ]] || {
+			echo "$layout: missing Homebrew refusal: $output"
+			return 1
+		}
+		[[ "$output" != *"CHECK_PASSED=yes"* ]] || {
+			echo "$layout: unexpectedly passed: $output"
+			return 1
+		}
+		[[ ! -s "$trace" ]] || {
+			echo "$layout: brew ran: $(tr '\n' ';' < "$trace")"
+			return 1
+		}
+	done
+}
+
+run_installer_check_beside_keg() {
+	local layout="$1" trace="$2"
+	rm -f "$trace"
+	rm -rf "$HOME/manual-reinstall" "$HOME/fakebrew-reinstall" "$HOME/fake-bin-reinstall"
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" BREW_TRACE="$trace" LAYOUT="$layout" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+
+log_error() { printf 'ERROR:%s\n' "$*"; }
+log_warning() { printf 'WARNING:%s\n' "$*"; }
+log_info() { :; }
+run_install_probe_with_timeout() {
+	[[ "$1" == 2 && "$2" == "/usr/bin/sw_vers" ]] || return 98
+	printf '14.0\n'
+}
+manual="$HOME/manual-reinstall/bin"
+CONFIG_DIR="$HOME/manual-reinstall/config"
+keg="$HOME/fakebrew-reinstall/Cellar/mole/1.0.0"
+mkdir -p "$manual" "$CONFIG_DIR" "$keg/bin" "$keg/libexec" "$HOME/fakebrew-reinstall/bin" "$HOME/fake-bin-reinstall"
+cp "$PROJECT_ROOT/mole" "$keg/libexec/mole"
+chmod +x "$keg/libexec/mole"
+ln -s ../libexec/mole "$keg/bin/mole"
+ln -s ../Cellar/mole/1.0.0/bin/mole "$HOME/fakebrew-reinstall/bin/mole"
+
+pin_reinstall_launcher() {
+	local word
+	word=$(LC_ALL=C printf '%q' "$2")
+	word=${word//\\/\\\\}
+	word=${word//&/\\&}
+	word=${word//|/\\|}
+	cp "$PROJECT_ROOT/mole" "$1"
+	/usr/bin/sed -i '' "s|^SCRIPT_DIR=.*|SCRIPT_DIR=$word|" "$1"
+	chmod +x "$1"
+}
+
+cat > "$HOME/fake-bin-reinstall/brew" << 'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$BREW_TRACE"
+exit 0
+STUB
+chmod +x "$HOME/fake-bin-reinstall/brew"
+
+# Brew-first PATH: `command -v mole` resolves Homebrew's Cellar symlink.
+export PATH="$HOME/fakebrew-reinstall/bin:$manual:$HOME/fake-bin-reinstall:/usr/bin:/bin"
+export HOMEBREW_PREFIX="$HOME/fakebrew-reinstall"
+
+case "$LAYOUT" in
+	pinned-manual)
+		pin_reinstall_launcher "$manual/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$manual"
+		;;
+	legacy-double-quoted)
+		# Older installers (e.g. V1.55.0) pinned SCRIPT_DIR with double quotes.
+		cat > "$manual/mole" << LEGACY
+#!/bin/bash
+# Mole - Main Entry Point
+SCRIPT_DIR="$CONFIG_DIR"
+source "\$SCRIPT_DIR/lib/core/common.sh"
+VERSION="1.55.0"
+LEGACY
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	empty)
+		INSTALL_DIR="$manual"
+		;;
+	foreign-mole)
+		printf '#!/bin/sh\necho not mole\n' > "$manual/mole"
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	foreign-pinned)
+		config_word=$(
+			export LC_ALL=C
+			printf '%q' "$CONFIG_DIR"
+		)
+		printf '#!/bin/bash\nSCRIPT_DIR=%s\nVERSION="1.0.0"\necho not mole\n' "$config_word" > "$manual/mole"
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	foreign-double-quoted)
+		printf '#!/bin/bash\nSCRIPT_DIR="%s"\nVERSION="1.55.0"\necho not mole\n' "$CONFIG_DIR" > "$manual/mole"
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	keg-prefix)
+		INSTALL_DIR="$keg/libexec"
+		;;
+	keg-pinned)
+		pin_reinstall_launcher "$keg/libexec/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$keg/libexec"
+		;;
+	keg-symlinked-dir)
+		pin_reinstall_launcher "$keg/libexec/mole" "$CONFIG_DIR"
+		ln -s "$keg/libexec" "$HOME/manual-reinstall/keg-link"
+		INSTALL_DIR="$HOME/manual-reinstall/keg-link"
+		;;
+	keg-config-pinned)
+		CONFIG_DIR="$keg/libexec"
+		pin_reinstall_launcher "$manual/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$manual"
+		;;
+	brew-bin)
+		INSTALL_DIR="$HOME/fakebrew-reinstall/bin"
+		;;
+	stale-brew-launcher)
+		INSTALL_DIR="$HOME/manual-reinstall/stale"
+		mkdir -p "$INSTALL_DIR"
+		pin_reinstall_launcher "$INSTALL_DIR/mole" "$HOME/fakebrew-reinstall/Cellar/mole/0.9.0/libexec"
+		;;
+	linked-launcher)
+		pin_reinstall_launcher "$manual/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$HOME/manual-reinstall/alias"
+		mkdir -p "$INSTALL_DIR"
+		ln -s "$manual/mole" "$INSTALL_DIR/mole"
+		;;
+	*)
+		printf 'unknown layout: %s\n' "$LAYOUT" >&2
+		exit 2
+		;;
+esac
+
+ACTION=install
+OSTYPE=darwin23
+check_requirements
+printf 'CHECK_PASSED=yes\n'
+EOF
+}
+
+run_installer_update_beside_keg() {
+	local layout="$1" trace="$2"
+	rm -f "$trace"
+	rm -rf "$HOME/manual-update" "$HOME/fakebrew-update" "$HOME/fake-bin-update"
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" BREW_TRACE="$trace" LAYOUT="$layout" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+
+log_error() { printf 'ERROR:%s\n' "$*"; }
+log_warning() { printf 'WARNING:%s\n' "$*"; }
+log_info() { :; }
+run_install_probe_with_timeout() {
+	[[ "$1" == 2 && "$2" == "/usr/bin/sw_vers" ]] || return 98
+	printf '14.0\n'
+}
+manual="$HOME/manual-update/bin"
+CONFIG_DIR="$HOME/manual-update/config"
+keg="$HOME/fakebrew-update/Cellar/mole/1.0.0"
+mkdir -p "$manual" "$CONFIG_DIR" "$keg/bin" "$keg/libexec" "$HOME/fakebrew-update/bin" "$HOME/fake-bin-update"
+cp "$PROJECT_ROOT/mole" "$keg/libexec/mole"
+chmod +x "$keg/libexec/mole"
+ln -s ../libexec/mole "$keg/bin/mole"
+# A launcher pinned the way install_files pins it, sed escaping included.
+pin_launcher() {
+	local word
+	word=$(LC_ALL=C printf '%q' "$2")
+	word=${word//\\/\\\\}
+	word=${word//&/\\&}
+	word=${word//|/\\|}
+	cp "$PROJECT_ROOT/mole" "$1"
+	/usr/bin/sed -i '' "s|^SCRIPT_DIR=.*|SCRIPT_DIR=$word|" "$1"
+	chmod +x "$1"
+}
+if [[ "$LAYOUT" == stale-brew-launcher ]]; then
+	pin_launcher "$HOME/fakebrew-update/bin/mole" "$HOME/fakebrew-update/Cellar/mole/0.9.0/libexec"
+else
+	ln -s ../Cellar/mole/1.0.0/bin/mole "$HOME/fakebrew-update/bin/mole"
+fi
+if [[ "$LAYOUT" == foreign-mole ]]; then
+	printf '#!/bin/sh\necho not mole\n' > "$manual/mole"
+	chmod +x "$manual/mole"
+else
+	pin_launcher "$manual/mole" "$CONFIG_DIR"
+fi
+cat > "$HOME/fake-bin-update/brew" << 'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$BREW_TRACE"
+exit 0
+STUB
+chmod +x "$HOME/fake-bin-update/brew"
+case "$LAYOUT" in
+	brew-first | keg-prefix)
+		export PATH="$HOME/fakebrew-update/bin:$manual:$HOME/fake-bin-update:/usr/bin:/bin"
+		;;
+	*)
+		export PATH="$manual:$HOME/fakebrew-update/bin:$HOME/fake-bin-update:/usr/bin:/bin"
+		;;
+esac
+INSTALL_DIR="$manual"
+[[ "$LAYOUT" == keg-prefix ]] && INSTALL_DIR="$keg/libexec"
+[[ "$LAYOUT" == stale-brew-launcher ]] && INSTALL_DIR="$HOME/fakebrew-update/bin"
+if [[ "$LAYOUT" == linked-launcher ]]; then
+	INSTALL_DIR="$HOME/manual-update/alias"
+	mkdir -p "$INSTALL_DIR"
+	ln -s "$manual/mole" "$INSTALL_DIR/mole"
+fi
+export HOMEBREW_PREFIX="$HOME/fakebrew-update"
+# The manual copy is already current, so its update path ends at the version
+# check without installing anything.
+SOURCE_DIR="$PROJECT_ROOT"
+get_installed_version() { printf '1.0.0\n'; }
+get_source_version() { printf '1.0.0\n'; }
+ACTION=update
+OSTYPE=darwin23
+perform_update
+EOF
 }
 
 @test "release verification fetches SHA256SUMS and its attestation once per tag" {

@@ -3636,8 +3636,10 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 stop_section_spinner() { :; }
-# Signals real processes when not stubbed; tests/clean_automation_browsers.bats owns it.
+# Both read the host process list and may report or signal real processes;
+# tests/clean_automation_browsers.bats and tests/clean_orphan_dev_servers.bats own them.
 clean_dev_automation_browsers() { :; }
+clean_dev_orphan_servers() { :; }
 clean_sqlite_temp_files() { :; }
 clean_dev_npm() { echo "npm"; }
 clean_homebrew() { echo "brew"; }
@@ -5857,6 +5859,8 @@ else
     clean_dev_go() { :; }
 fi
 clean_dev_rust() { echo later-section >> "$HOME/trace"; return 143; }
+clean_dev_automation_browsers() { echo later-section >> "$HOME/trace"; }
+clean_dev_orphan_servers() { echo later-section >> "$HOME/trace"; }
 rc=0
 clean_developer_tools || rc=$?
 printf 'RC=%s CANCEL=%s\n' "$rc" "${MOLE_CLEAN_CANCEL_STATUS:-0}"
@@ -6798,4 +6802,87 @@ state=0; rustup_process_state || state=$?
 [[ $state -eq 1 ]] || { echo "unrelated process blocked downloads: $state"; exit 1; }
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "clean_pnpm_stores resolves store path directly without a separate --version fork" {
+    local test_home="$HOME/pnpm-direct-home"
+    rm -rf "$test_home"
+    mkdir -p "$test_home/bin" "$test_home/store"
+    cat > "$test_home/bin/pnpm" <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/pnpm.log"
+if [[ "${1:-} ${2:-}" == "store path" ]]; then
+    if [[ -n "${PNPM_TEST_RC:-}" ]]; then
+        exit "$PNPM_TEST_RC"
+    fi
+    printf '%s\n' "$HOME/store"
+    exit 0
+fi
+exit 0
+SCRIPT
+    chmod +x "$test_home/bin/pnpm"
+
+    run env HOME="$test_home" PATH="$test_home/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+pnpm_process_blocks_prune() { return 1; }
+list_installed_pnpm_binaries() { printf '%s\n' "$HOME/bin/pnpm"; }
+is_safe_pnpm_store_path() { [[ "$1" == "$HOME/store" ]]; }
+clean_tool_cache() { printf 'CLEANED=%s|%s\n' "$1" "$2"; }
+
+clean_pnpm_stores
+echo "---"
+PNPM_TEST_RC=1 clean_pnpm_stores
+echo "---"
+sig_rc=0
+PNPM_TEST_RC=130 clean_pnpm_stores || sig_rc=$?
+printf 'SIG_RC=%d\n' "$sig_rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local log_calls=""
+    log_calls=$(cat "$test_home/pnpm.log")
+    [[ "$log_calls" != *"--version"* ]] || { echo "$log_calls"; return 1; }
+    [[ "$output" == *"CLEANED=pnpm cache|$test_home/store"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIG_RC=130"* ]] || { echo "$output"; return 1; }
+}
+
+@test "mole_docker_endpoint_is_local reads the current context on every call" {
+    local test_home="$HOME/docker-context-home"
+    rm -rf "$test_home"
+    mkdir -p "$test_home/bin"
+    cat > "$test_home/bin/docker" <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/docker_endpoint.calls"
+# The selected context lives in docker config, as after docker context use.
+read -r context < "$HOME/docker_context"
+case "$context" in
+    local) echo "unix:///var/run/docker.sock"; exit 0 ;;
+    remote) echo "tcp://10.0.0.5:2376"; exit 0 ;;
+    fail) exit 1 ;;
+    interrupted) exit 130 ;;
+esac
+SCRIPT
+    chmod +x "$test_home/bin/docker"
+
+    run env HOME="$test_home" PATH="$test_home/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+: > "$HOME/docker_endpoint.calls"
+# Same environment throughout: only the selected context changes between calls.
+for context in local remote local fail interrupted; do
+    echo "$context" > "$HOME/docker_context"
+    rc=0
+    mole_docker_endpoint_is_local || rc=$?
+    printf '%s=%s ' "$context" "$rc"
+done
+calls=$(wc -l < "$HOME/docker_endpoint.calls")
+printf '\nCALLS=%s\n' "${calls// /}"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"local=0 remote=1 local=0 fail=2 interrupted=130 "* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CALLS=5"* ]] || { echo "$output"; return 1; }
 }

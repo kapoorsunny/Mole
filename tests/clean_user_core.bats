@@ -2176,6 +2176,51 @@ EOF
     [ -f "$support/Plain Folder/Crashpad/completed/report.dmp" ] || { echo "$output"; return 1; }
 }
 
+@test "clean_application_support_logs preserves safe_remove fallback sizing when item or bulk size is unknown" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_item_size_bytes() { return 1; }
+safe_remove() { printf 'REMOVE=%s SILENT=%s ARG3=%s\n' "$1" "$2" "${3-<unset>}" >> "$HOME/remove-calls"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+
+item_file="$HOME/Library/Application Support/TestUnknownApp/Code Cache/single.bin"
+bulk_dir="$HOME/Library/Application Support/TestUnknownBulkApp/Crashpad/completed"
+group_item="$HOME/Library/Group Containers/group.com.apple.contentdelivery/Logs/small.log"
+group_bulk="$HOME/Library/Group Containers/group.com.apple.contentdelivery/Library/Logs"
+mkdir -p "${item_file%/*}" "$bulk_dir" "${group_item%/*}" "$group_bulk"
+printf 'x\n' > "$item_file"
+printf 'y\n' > "$group_item"
+for i in $(seq 1 101); do
+    touch "$bulk_dir/f-$i.dmp"
+    touch "$group_bulk/g-$i.log"
+done
+
+clean_application_support_logs
+cat "$HOME/remove-calls"
+command rm -rf "$HOME/Library/Application Support/TestUnknownApp" \
+    "$HOME/Library/Application Support/TestUnknownBulkApp" \
+    "$HOME/Library/Group Containers/group.com.apple.contentdelivery" \
+    "$HOME/remove-calls"
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Application Support/TestUnknownApp/Code Cache/single.bin SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Application Support/TestUnknownBulkApp/Crashpad/completed SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Group Containers/group.com.apple.contentdelivery/Logs/small.log SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" == *"REMOVE=$HOME/Library/Group Containers/group.com.apple.contentdelivery/Library/Logs SILENT=true ARG3=<unset>"* ]] || return 1
+    [[ "$output" != *"ARG3=unknown"* ]] || return 1
+}
+
 @test "clean_application_support_logs uses bulk clean for large Application Support directories" {
     local support_home="$HOME/support-appsupport-bulk"
     run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=true /bin/bash --noprofile --norc << 'EOF'
@@ -5696,8 +5741,7 @@ echo "SECTION_BUDGET=[${_MOLE_CONTAINER_CACHE_PROBE_DEADLINE}]"
 # the cap check the real old render below would be offered.
 (
     run_with_timeout() {
-        local i
-        for i in $(seq 1 20001); do printf '2 %s/%s\n' "$folder" "$(printf '%064x' "$i")-640-480-0-1.bmp"; done
+        awk -v f="$folder" 'BEGIN { for (i = 1; i <= 20001; i++) printf "2 %s/%048d%016x-640-480-0-1.bmp\n", f, 0, i }'
         printf '1 %s/%s\n%s %s/%s\n' "$folder" "$oldest" "$(date +%s)" "$folder" "$newest"
     }
     _wallpaper_stale_render_files
@@ -5973,4 +6017,127 @@ BASH
     [[ "$output" != *"typescript"* ]] || return 1
     [[ "$output" != *"cargo-home"* ]] || return 1
     [[ "$output" != *"rustup-home"* ]] || return 1
+}
+
+@test "clean_application_support_logs skips empty cache folders without probing process use" {
+    local support_home="$HOME/support-empty-fast"
+    rm -rf "$support_home"
+    local support="$support_home/Library/Application Support"
+    mkdir -p "$support/EmptyApp/Code Cache" "$support/EmptyApp/GPUCache" "$support/EmptyApp/Crashpad/completed"
+    local probe_log="$BATS_TEST_TMPDIR/in-use.calls"
+    : > "$probe_log"
+
+    run env HOME="$support_home" PROJECT_ROOT="$PROJECT_ROOT" PROBE_LOG="$probe_log" DRY_RUN=true \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+update_progress_if_needed() { return 1; }
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+app_support_dir_in_use() { printf '%s\n' "$1" >> "$PROBE_LOG"; return 1; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_application_support_logs
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(wc -l < "$probe_log" | tr -d ' ')" -eq 0 ]
+}
+
+@test "clean_user_essentials retains cache folders holding UNIX sockets and handles probe states" {
+    command -v python3 > /dev/null 2>&1 || skip "python3 required"
+    local sock_home="$HOME/sock-cache-home"
+    rm -rf "$sock_home"
+    mkdir -p "$sock_home/Library/Caches/daemon-d1" \
+        "$sock_home/Library/Caches/daemon-d2/run" \
+        "$sock_home/Library/Caches/ordinary-app"
+    printf 'junk\n' > "$sock_home/Library/Caches/ordinary-app/blob.tmp"
+    printf 'pid\n' > "$sock_home/Library/Caches/daemon-d1/pid"
+    python3 - "$sock_home/Library/Caches/daemon-d1" "$sock_home/Library/Caches/daemon-d2/run" << 'PY'
+import os, socket, sys
+for d in sys.argv[1:]:
+    os.chdir(d)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind("daemon.sock")
+    s.close()
+PY
+
+    # 1. End-to-end real mode through bin/clean.sh: socket roots kept, ordinary root cleaned.
+    run env HOME="$sock_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+_user_cache_root_held_by_singleton() { return 1; }
+clean_application_support_logs() { :; }
+_clean_user_log_directory() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_user_essentials
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -S "$sock_home/Library/Caches/daemon-d1/daemon.sock" ] || { echo "depth-1 socket deleted"; return 1; }
+    [ -S "$sock_home/Library/Caches/daemon-d2/run/daemon.sock" ] || { echo "depth-2 socket deleted"; return 1; }
+    [ ! -e "$sock_home/Library/Caches/ordinary-app" ] || { echo "ordinary cache should be cleaned"; return 1; }
+
+    # 2. Timeout/error on socket probe retains only the failing candidate; signal cancels.
+    mkdir -p "$sock_home/Library/Caches/slow-app" "$sock_home/Library/Caches/cleanable-app"
+    run env HOME="$sock_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+_user_cache_deno_delete_guard() { return 0; }
+_user_cache_root_held_by_singleton() { return 1; }
+
+run_with_timeout() { return 124; }
+_MOLE_SAFE_CLEAN_SKIP_PATH=""
+rc=0
+_user_cache_delete_guard "$HOME/Library/Caches/slow-app" || rc=$?
+printf 'TIMEOUT=%s|%s|\n' "$rc" "${_MOLE_SAFE_CLEAN_SKIP_PATH##*/}"
+
+run_with_timeout() { return 130; }
+_MOLE_SAFE_CLEAN_SKIP_PATH=""
+rc=0
+_user_cache_delete_guard "$HOME/Library/Caches/slow-app" || rc=$?
+printf 'SIGNAL=%s|%s|\n' "$rc" "$_MOLE_SAFE_CLEAN_SKIP_PATH"
+
+run_with_timeout() { shift; "$@"; }
+rc=0
+_user_cache_final_guard "$HOME/Library/Caches/daemon-d1" || rc=$?
+printf 'FINAL_SOCK=%s\n' "$rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"TIMEOUT=1|slow-app|"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIGNAL=130||"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"FINAL_SOCK=1"* ]] || { echo "$output"; return 1; }
+    rm -rf "$sock_home"
+}
+
+@test "_large_prefetch_queue_rows schedules pnpm stores first and queues stale JetBrains dirs" {
+    local order_home="$HOME/large-prefetch-order"
+    rm -rf "$order_home"
+    mkdir -p "$order_home/Library/pnpm/store" \
+        "$order_home/Library/Mail" \
+        "$order_home/.m2/repository" \
+        "$order_home/Library/Application Support/JetBrains/PyCharm2024.3" \
+        "$order_home/Library/Application Support/JetBrains/PyCharm2025.2"
+
+    run env HOME="$order_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+_large_prefetch_queue_rows
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local first_line=""
+    first_line=$(printf '%s\n' "$output" | head -n 1)
+    [[ "$first_line" == "$order_home/Library/pnpm/store" ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"$order_home/Library/Application Support/JetBrains/PyCharm2024.3"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"$order_home/Library/Application Support/JetBrains/PyCharm2025.2"* ]] || { echo "$output"; return 1; }
 }

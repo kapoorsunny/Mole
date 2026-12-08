@@ -4,6 +4,9 @@
 # Supports update and edge installs.
 
 set -euo pipefail
+# An inherited SHELLOPTS=noclobber or BASH_ENV `set -C` would make `>` into a
+# file mktemp already created fail; turn noclobber off as lib/core/base.sh does.
+set +C
 
 # The installed entrypoint refuses to run as root, so a root install would
 # write every file and then fail its own verification probe with the wrong
@@ -330,8 +333,7 @@ install_lock_has_unsafe_ancestor() {
         INSTALL_LOCK_UNSAFE_ANCESTOR_REASON="unreadable"
         acl_listing=$(/bin/ls -lde "$probe" 2> /dev/null) || return 0
         INSTALL_LOCK_UNSAFE_ANCESTOR_REASON="acl"
-        if printf '%s\n' "$acl_listing" |
-            /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:.*[[:space:]]allow[[:space:]]'; then
+        if /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:.*[[:space:]]allow[[:space:]]' <<< "$acl_listing"; then
             return 0
         fi
         [[ "$probe" == "/" ]] && break
@@ -411,7 +413,7 @@ install_lock_prepare_dir() {
     # Once this succeeds, only the expected owner can mutate directory entries.
     install_lock_command "$use_sudo" /bin/chmod -N "$lock_dir" 2> /dev/null || return 1
     acl_listing=$(install_lock_command "$use_sudo" /bin/ls -lde "$lock_dir" 2> /dev/null) || return 1
-    if printf '%s\n' "$acl_listing" | /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:'; then
+    if /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:' <<< "$acl_listing"; then
         return 1
     fi
     owner_uid=$(install_lock_command "$use_sudo" /usr/bin/stat -f%u "$lock_dir" 2> /dev/null || true)
@@ -1098,7 +1100,7 @@ write_install_channel_metadata() {
         if [[ -n "$install_receipt" ]]; then
             printf 'INSTALL_RECEIPT=%s\n' "$install_receipt"
         fi
-    } > "$tmp_file" || {
+    } >| "$tmp_file" || {
         rm -f "$tmp_file" 2> /dev/null || true
         return 1
     }
@@ -1243,13 +1245,16 @@ check_requirements() {
         local is_homebrew_binary=false
 
         if [[ -n "$mole_path" && -L "$mole_path" ]]; then
-            if readlink "$mole_path" | grep -q "Cellar/mole"; then
+            if grep -q "Cellar/mole" < <(readlink "$mole_path"); then
                 is_homebrew_binary=true
             fi
         fi
 
         if [[ "$is_homebrew_binary" == "true" ]]; then
-            if [[ "$ACTION" == "update" ]]; then
+            # Updating or reinstalling a manual copy whose directory already
+            # holds the launcher pinned to CONFIG_DIR targets that copy, not
+            # the Homebrew keg earlier in PATH.
+            if [[ "$ACTION" == "update" ]] || install_dir_holds_this_launcher; then
                 return 0
             fi
 
@@ -1541,7 +1546,7 @@ install_files() {
                 # directory an earlier sudo install left root-owned still
                 # refuses, and without this check the update reported success
                 # beside the stale files.
-                if ! cp -rf "${bin_files[@]}" "$CONFIG_DIR/bin/"; then
+                if ! cp -Rf "${bin_files[@]}" "$CONFIG_DIR/bin/"; then
                     report_config_copy_failure "$CONFIG_DIR/bin"
                     return 1
                 fi
@@ -1558,7 +1563,7 @@ install_files() {
         if [[ "$source_lib_abs" != "$config_lib_abs" ]]; then
             local -a lib_files=("$SOURCE_DIR/lib"/*)
             if [[ -e "${lib_files[0]}" ]]; then
-                if ! cp -rf "${lib_files[@]}" "$CONFIG_DIR/lib/"; then
+                if ! cp -Rf "${lib_files[@]}" "$CONFIG_DIR/lib/"; then
                     report_config_copy_failure "$CONFIG_DIR/lib"
                     return 1
                 fi
@@ -1607,7 +1612,7 @@ install_files() {
         # in a UTF-8 locale it leaves lead bytes raw and escapes only some
         # continuation bytes, so the pinned line is not valid UTF-8.
         local config_word config_replacement
-        # shellcheck disable=SC2031 # each command substitution sets its own C locale
+        # shellcheck disable=SC2030,SC2031 # each command substitution sets its own C locale
         config_word=$(
             export LC_ALL=C
             printf '%q' "$config_dir_abs"
@@ -1760,6 +1765,70 @@ homebrew_owns_mole() {
     return 1
 }
 
+# Whether INSTALL_DIR holds the genuine Mole launcher this run would write:
+# install_files pins its `SCRIPT_DIR=` line to CONFIG_DIR, serialized as below,
+# and `mo update` passes the running copy's directory and config as --prefix
+# and --config. Require Mole's launcher markers alongside the exact pin so an
+# unrelated `mole` script with a matching `SCRIPT_DIR=` line is refused, reject
+# any target or config whose physical path sits inside a Homebrew keg, and leave
+# symlinked launchers alone because install_files would replace the link itself.
+# The file is read byte-wise under LC_ALL=C, never run.
+install_dir_holds_this_launcher() {
+    local launcher="$INSTALL_DIR/mole" install_dir_phys config_dir_abs config_dir_phys config_word
+    [[ -f "$launcher" && ! -L "$launcher" ]] || return 1
+    install_dir_phys=$(cd -P "$INSTALL_DIR" 2> /dev/null && pwd) || return 1
+    config_dir_abs=$(cd "$CONFIG_DIR" 2> /dev/null && pwd) || return 1
+    config_dir_phys=$(cd -P "$CONFIG_DIR" 2> /dev/null && pwd) || return 1
+
+    case "$install_dir_phys" in
+        */Cellar/mole | */Cellar/mole/*) return 1 ;;
+    esac
+    case "$config_dir_phys" in
+        */Cellar/mole | */Cellar/mole/*) return 1 ;;
+    esac
+
+    local -a brew_prefixes=("${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local)
+    local brew_bin=""
+    brew_bin=$(command -v brew 2> /dev/null || true)
+    if [[ -n "$brew_bin" ]]; then
+        brew_prefixes+=("$(dirname "$(dirname "$brew_bin")")")
+    fi
+    local brew_prefix keg_phys
+    for brew_prefix in "${brew_prefixes[@]}"; do
+        [[ -n "$brew_prefix" && -d "$brew_prefix/Cellar/mole" ]] || continue
+        keg_phys=$(cd -P "$brew_prefix/Cellar/mole" 2> /dev/null && pwd) || continue
+        if [[ "$install_dir_phys" == "$keg_phys" || "$install_dir_phys" == "$keg_phys"/* ||
+            "$config_dir_phys" == "$keg_phys" || "$config_dir_phys" == "$keg_phys"/* ]]; then
+            return 1
+        fi
+    done
+
+    # shellcheck disable=SC2031 # each command substitution sets its own C locale
+    config_word=$(
+        export LC_ALL=C
+        printf '%q' "$config_dir_abs"
+    )
+    # Older installers wrote SCRIPT_DIR="$config_dir_abs" verbatim; accept that
+    # legacy form only when the path needs no double-quote escaping.
+    local expected_quoted=""
+    case "$config_dir_abs" in
+        *'"'* | *\\* | *'$'* | *'`'*) ;;
+        *) expected_quoted="SCRIPT_DIR=\"$config_dir_abs\"" ;;
+    esac
+    MOLE_EXPECTED_SCRIPT_DIR="SCRIPT_DIR=$config_word" \
+        MOLE_EXPECTED_SCRIPT_DIR_QUOTED="$expected_quoted" \
+        LC_ALL=C /usr/bin/awk '
+        NR == 1 { bash = ($0 == "#!/bin/bash") }
+        $0 == "# Mole - Main CLI entrypoint." || $0 == "# Mole - Main Entry Point" { main = 1 }
+        $0 == ENVIRON["MOLE_EXPECTED_SCRIPT_DIR"] ||
+            (ENVIRON["MOLE_EXPECTED_SCRIPT_DIR_QUOTED"] != "" && $0 == ENVIRON["MOLE_EXPECTED_SCRIPT_DIR_QUOTED"]) { pinned = 1 }
+        /^VERSION=/ { version = 1 }
+        $0 == "source \"$SCRIPT_DIR/lib/core/common.sh\"" || $0 == "source \"$SCRIPT_DIR/lib/common.sh\"" { library = 1 }
+        NR >= 256 { exit }
+        END { exit !(bash && main && pinned && version && library) }
+    ' "$launcher" 2> /dev/null
+}
+
 # Main install/update flows
 perform_install() {
     check_requirements
@@ -1807,7 +1876,9 @@ perform_install() {
 perform_update() {
     check_requirements
 
-    if homebrew_owns_mole; then
+    # A keg beside the manual copy being updated is not this run's install:
+    # update the manual copy and leave brew out of it.
+    if homebrew_owns_mole && ! install_dir_holds_this_launcher; then
         if [[ "$EUID" -eq 0 ]]; then
             log_error "Run the Homebrew update without sudo."
             return 1

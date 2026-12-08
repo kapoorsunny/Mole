@@ -106,8 +106,11 @@ func measureInsightSizeWithPublication(ctx context.Context, path string, publica
 }
 
 func isOldDownloadsOverviewPath(path string) bool {
+	if path == "" {
+		return false
+	}
 	home := os.Getenv("HOME")
-	return home != "" && path == filepath.Join(home, "Downloads")
+	return home != "" && filepath.Clean(path) == filepath.Join(filepath.Clean(home), "Downloads")
 }
 
 // measureOldDownloads calculates total size of files in a directory
@@ -153,7 +156,9 @@ func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, e
 				failures.record(err)
 				total += size
 			} else {
-				total += info.Size()
+				// Size files as the scanner does, so a sparse file counts its
+				// allocated blocks, as du does for the directories above.
+				total += getActualFileSize(filepath.Join(dir, entry.Name()), info)
 			}
 		}
 	}
