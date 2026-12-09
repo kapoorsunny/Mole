@@ -75,7 +75,7 @@ clean_trash() {
             # Each item is measured; one large folder takes over a second.
             start_section_spinner "Measuring Trash..."
             while IFS= read -r -d '' trash_item; do
-                [[ -e "$trash_item" ]] || continue
+                [[ -e "$trash_item" || -L "$trash_item" ]] || continue
                 if is_path_whitelisted "$trash_item" 2> /dev/null ||
                     (declare -f holds_compiled_model_cache > /dev/null 2>&1 &&
                         holds_compiled_model_cache "$trash_item" 2> /dev/null); then
@@ -1658,6 +1658,9 @@ process_container_cache() {
         return 0
     fi
     local cache_dir="$container_dir/Data/Library/Caches"
+    # Unreadable caches (TCC-protected containers) fail the bounded listing
+    # anyway; each failed find costs ~0.1s and they number in the hundreds.
+    [[ -r "$cache_dir" ]] || return 0
     _mole_dir_has_entries "$cache_dir" || return 0
     local -a _MOLE_CONTAINER_CACHE_ENTRIES=()
     local scan_rc=0

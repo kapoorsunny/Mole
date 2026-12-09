@@ -717,7 +717,7 @@ EOF
 	[[ "$output" == *"|4000" ]]
 }
 
-@test "uninstall metadata cache version invalidates logical-size snapshots" {
+@test "uninstall metadata cache version invalidates stale snapshots" {
 	src="$HOME/uninstall_source.sh"
 	sourceable_uninstall_sh "$src"
 
@@ -725,7 +725,7 @@ EOF
 		/bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$SRC_PATH"
-[[ "$MOLE_UNINSTALL_META_CACHE_FILE" == */uninstall_app_metadata_v5 ]]
+[[ "$MOLE_UNINSTALL_META_CACHE_FILE" == */uninstall_app_metadata_v6 ]]
 EOF
 
 	[ "$status" -eq 0 ]
@@ -1765,4 +1765,33 @@ got2=$(uninstall_resolve_bundle_id "$HOME/Prefetch.app")
 INNER
 
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "a symlink to an app already in a scanned root is not listed again" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SRC_PATH="$src" \
+		/bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+apps="$HOME/Applications"
+mkdir -p "$apps/Real.app/Contents" "$HOME/external/Outside.app/Contents"
+ln -s "$apps/Real.app" "$apps/Absolute Link.app"
+( cd "$apps" && ln -s "Real.app" "Relative Link.app" )
+ln -s "$HOME/external/Outside.app" "$apps/Outside Link.app"
+ln -s "$apps/Missing.app" "$apps/Dangling.app"
+uninstall_should_skip_app_path "$apps/Real.app" || echo "REAL=listed"
+uninstall_should_skip_app_path "$apps/Absolute Link.app" && echo "ABS=skipped"
+uninstall_should_skip_app_path "$apps/Relative Link.app" && echo "REL=skipped"
+uninstall_should_skip_app_path "$apps/Outside Link.app" || echo "OUTSIDE=listed"
+uninstall_should_skip_app_path "$apps/Dangling.app" && echo "DANGLING=skipped"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"REAL=listed"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"ABS=skipped"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"REL=skipped"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"OUTSIDE=listed"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"DANGLING=skipped"* ]] || { echo "$output"; return 1; }
 }

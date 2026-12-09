@@ -1398,6 +1398,116 @@ EOF
     [[ "$output" == *"Trash · would empty, 3 items"* ]]
 }
 
+@test "clean_trash previews and removes dangling symlinks without leaving them behind" {
+    local test_home="$HOME/trash-dangling-symlink-home"
+    rm -rf "$test_home" # SAFE: reset this test's temporary HOME fixture
+    mkdir -p "$test_home/.Trash" "$test_home/keep_dir"
+    printf 'keep\n' > "$test_home/keep_dir/keep.txt"
+    ln -s "$test_home/nonexistent/target" "$test_home/.Trash/dangling_link"
+    ln -s "$test_home/keep_dir" "$test_home/.Trash/live_link"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+eval "$(awk '/^register_dry_run_cleanup_target\(\)/,/^}/' "$PROJECT_ROOT/bin/clean.sh")"
+eval "$(awk '/^append_dry_run_cleanup_target\(\)/,/^}/' "$PROJECT_ROOT/bin/clean.sh")"
+eval "$(awk '/^record_dry_run_cleanup_target\(\)/,/^}/' "$PROJECT_ROOT/bin/clean.sh")"
+CLEAN_PREVIEW_LEDGER_FILE="$HOME/.ledger"
+: > "$CLEAN_PREVIEW_LEDGER_FILE"
+DRY_RUN=true
+stop_section_spinner() { :; }
+start_section_spinner() { :; }
+note_activity() { :; }
+is_path_whitelisted() { return 1; }
+clean_trash
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"Trash · would empty, 2 items"* ]] || {
+        echo "$output"
+        return 1
+    }
+    [[ -L "$test_home/.Trash/dangling_link" ]] || {
+        echo "dry-run removed dangling_link"
+        return 1
+    }
+    [[ -L "$test_home/.Trash/live_link" ]] || {
+        echo "dry-run removed live_link"
+        return 1
+    }
+    tr '\0' '\n' < "$test_home/.ledger" > "$test_home/.ledger.lines"
+    grep -Fxq "$test_home/.Trash/dangling_link" "$test_home/.ledger.lines" || {
+        echo "dry-run ledger missed dangling_link"
+        return 1
+    }
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+note_activity() { :; }
+is_path_whitelisted() { return 1; }
+debug_log() { :; }
+clean_trash
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"Trash · emptied, 2 items"* ]] || {
+        echo "$output"
+        return 1
+    }
+    [[ ! -L "$test_home/.Trash/dangling_link" && ! -e "$test_home/.Trash/dangling_link" ]] || {
+        echo "dangling_link remained on disk"
+        return 1
+    }
+    [[ ! -L "$test_home/.Trash/live_link" && ! -e "$test_home/.Trash/live_link" ]] || {
+        echo "live_link remained on disk"
+        return 1
+    }
+    [[ -f "$test_home/keep_dir/keep.txt" ]] || {
+        echo "live_link target was damaged"
+        return 1
+    }
+
+    # A second pass must see an empty Trash rather than repeating "emptied, 1 item".
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+note_activity() { :; }
+is_path_whitelisted() { return 1; }
+debug_log() { :; }
+clean_trash
+EOF
+
+    rm -rf "$test_home" # SAFE: test fixture HOME
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == "" ]] || {
+        echo "second pass unexpectedly reported: $output"
+        return 1
+    }
+}
+
 @test "clean_trash dry run stops when the final Trash validation times out" {
     rm -rf "$HOME/.Trash" # SAFE: reset this test's temporary HOME fixture before populating it
     mkdir -p "$HOME/.Trash"
@@ -2646,6 +2756,49 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" != *"LISTED:$HOME/Library/Containers/com.example.Empty/"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"LISTED:$HOME/Library/Containers/com.example.Hidden/Data/Library/Caches"* ]] || { echo "$output"; return 1; }
+}
+
+@test "process_container_cache skips an unreadable Caches folder without listing or counting it" {
+    [[ "$(id -u)" != "0" ]] || skip "root ignores directory modes"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+should_protect_data() { return 1; }
+is_critical_system_component() { return 1; }
+_container_cache_list_entries() { echo "LISTED:$1"; _MOLE_CONTAINER_CACHE_ENTRIES=(); }
+
+root="$HOME/Library/Containers"
+for name in NoRead NoAccess Readable; do
+    mkdir -p "$root/com.example.$name/Data/Library/Caches"
+    touch "$root/com.example.$name/Data/Library/Caches/payload"
+done
+trap 'chmod 700 "$root/com.example.NoRead/Data/Library/Caches" "$root/com.example.NoAccess/Data/Library/Caches"' EXIT
+# 300 matches the TCC-denied shape: searchable but not listable.
+chmod 300 "$root/com.example.NoRead/Data/Library/Caches"
+chmod 000 "$root/com.example.NoAccess/Data/Library/Caches"
+total_size=0
+total_size_partial=false
+cleaned_count=0
+found_any=false
+precise_size_limit=64
+precise_size_used=0
+for name in NoRead NoAccess Readable; do
+    rc=0
+    process_container_cache "$root/com.example.$name" || rc=$?
+    echo "RC:$name=$rc"
+done
+printf 'FOUND=%s CLEANED=%s SIZE=%s PARTIAL=%s\n' \
+    "$found_any" "$cleaned_count" "$total_size" "$total_size_partial"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"LISTED:$HOME/Library/Containers/com.example.NoRead/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"LISTED:$HOME/Library/Containers/com.example.NoAccess/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LISTED:$HOME/Library/Containers/com.example.Readable/Data/Library/Caches"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC:NoRead=0"* && "$output" == *"RC:NoAccess=0"* && "$output" == *"RC:Readable=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"FOUND=false CLEANED=0 SIZE=0 PARTIAL=false"* ]] || { echo "$output"; return 1; }
 }
 
 @test "process_container_cache counts only items safe_remove actually removed (#1471)" {

@@ -12,13 +12,76 @@ if [[ "$EUID" -eq 0 ]]; then
     exit 1
 fi
 
-# Preserve user's locale for app display name lookup.
+# Preserve user's locale (including set-vs-unset state) for app display name
+# lookup and non-ASCII matching.
+readonly MOLE_UNINSTALL_USER_LC_ALL_SET="${LC_ALL+1}"
 readonly MOLE_UNINSTALL_USER_LC_ALL="${LC_ALL:-}"
+readonly MOLE_UNINSTALL_USER_LC_CTYPE_SET="${LC_CTYPE+1}"
+readonly MOLE_UNINSTALL_USER_LC_CTYPE="${LC_CTYPE:-}"
+readonly MOLE_UNINSTALL_USER_LANG_SET="${LANG+1}"
 readonly MOLE_UNINSTALL_USER_LANG="${LANG:-}"
 
 # Fix locale issues on non-English systems.
 export LC_ALL=C
 export LANG=C
+
+# Run a command with the user's original locale restored instead of Mole's
+# forced LC_ALL=C / LANG=C. When invoked outside bin/uninstall.sh (such as unit
+# tests extracting helpers without running startup), keep the ambient locale.
+uninstall_run_with_user_locale() {
+    if [[ "${MOLE_UNINSTALL_USER_LC_ALL_SET+set}" == "set" || "${MOLE_UNINSTALL_USER_LC_CTYPE_SET+set}" == "set" || "${MOLE_UNINSTALL_USER_LANG_SET+set}" == "set" || "${MOLE_UNINSTALL_USER_LC_ALL+set}" == "set" || "${MOLE_UNINSTALL_USER_LC_CTYPE+set}" == "set" || "${MOLE_UNINSTALL_USER_LANG+set}" == "set" ]]; then
+        local old_lc_all_set="${LC_ALL+1}"
+        local old_lc_all="${LC_ALL:-}"
+        local old_lc_ctype_set="${LC_CTYPE+1}"
+        local old_lc_ctype="${LC_CTYPE:-}"
+        local old_lang_set="${LANG+1}"
+        local old_lang="${LANG:-}"
+
+        if [[ "${MOLE_UNINSTALL_USER_LC_ALL_SET:-}" == "1" ]]; then
+            export LC_ALL="${MOLE_UNINSTALL_USER_LC_ALL:-}"
+        elif [[ -z "${MOLE_UNINSTALL_USER_LC_ALL_SET+set}" && -n "${MOLE_UNINSTALL_USER_LC_ALL:-}" ]]; then
+            export LC_ALL="$MOLE_UNINSTALL_USER_LC_ALL"
+        else
+            unset LC_ALL
+        fi
+        if [[ "${MOLE_UNINSTALL_USER_LC_CTYPE_SET:-}" == "1" ]]; then
+            export LC_CTYPE="${MOLE_UNINSTALL_USER_LC_CTYPE:-}"
+        elif [[ -z "${MOLE_UNINSTALL_USER_LC_CTYPE_SET+set}" && -n "${MOLE_UNINSTALL_USER_LC_CTYPE:-}" ]]; then
+            export LC_CTYPE="$MOLE_UNINSTALL_USER_LC_CTYPE"
+        else
+            unset LC_CTYPE
+        fi
+        if [[ "${MOLE_UNINSTALL_USER_LANG_SET:-}" == "1" ]]; then
+            export LANG="${MOLE_UNINSTALL_USER_LANG:-}"
+        elif [[ -z "${MOLE_UNINSTALL_USER_LANG_SET+set}" && -n "${MOLE_UNINSTALL_USER_LANG:-}" ]]; then
+            export LANG="$MOLE_UNINSTALL_USER_LANG"
+        else
+            unset LANG
+        fi
+
+        local rc=0
+        "$@" || rc=$?
+
+        if [[ "$old_lc_all_set" == "1" ]]; then
+            export LC_ALL="$old_lc_all"
+        else
+            unset LC_ALL
+        fi
+        if [[ "$old_lc_ctype_set" == "1" ]]; then
+            export LC_CTYPE="$old_lc_ctype"
+        else
+            unset LC_CTYPE
+        fi
+        if [[ "$old_lang_set" == "1" ]]; then
+            export LANG="$old_lang"
+        else
+            unset LANG
+        fi
+        return "$rc"
+    else
+        "$@"
+    fi
+}
 
 # Load shared helpers.
 _mole_src="${BASH_SOURCE[0]}"
@@ -44,7 +107,7 @@ files_cleaned=0
 total_size_cleaned=0
 
 readonly MOLE_UNINSTALL_META_CACHE_DIR="$HOME/.cache/mole"
-readonly MOLE_UNINSTALL_META_CACHE_FILE="$MOLE_UNINSTALL_META_CACHE_DIR/uninstall_app_metadata_v5"
+readonly MOLE_UNINSTALL_META_CACHE_FILE="$MOLE_UNINSTALL_META_CACHE_DIR/uninstall_app_metadata_v6"
 readonly MOLE_UNINSTALL_META_CACHE_LOCK="${MOLE_UNINSTALL_META_CACHE_FILE}.lock"
 readonly MOLE_UNINSTALL_META_REFRESH_TTL=604800 # 7 days
 readonly MOLE_UNINSTALL_EPOCH_FLOOR=978307200
@@ -259,14 +322,8 @@ uninstall_resolve_display_name() {
         localized_name=$(_uninstall_localized_bundle_name "$app_path")
 
         local md_display_name=""
-        if [[ -n "$localized_name" ]]; then
-            :
-        elif [[ -n "$MOLE_UNINSTALL_USER_LC_ALL" ]]; then
-            md_display_name=$(run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" env LC_ALL="$MOLE_UNINSTALL_USER_LC_ALL" LANG="$MOLE_UNINSTALL_USER_LANG" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
-        elif [[ -n "$MOLE_UNINSTALL_USER_LANG" ]]; then
-            md_display_name=$(run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" env LANG="$MOLE_UNINSTALL_USER_LANG" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
-        else
-            md_display_name=$(run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
+        if [[ -z "$localized_name" ]]; then
+            md_display_name=$(uninstall_run_with_user_locale run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
         fi
 
         local bundle_display_name
@@ -591,6 +648,18 @@ uninstall_print_app_search_dirs() {
     printf '%s\n' "${app_dirs[@]}"
 }
 
+# A link to a bundle that sits directly in a scanned app root lists the same
+# app twice, and uninstalling the link removes only the link.
+uninstall_symlink_target_is_listed() {
+    local target_parent="${1%/*}" app_dir
+    [[ -n "$target_parent" ]] || return 1
+    while IFS= read -r app_dir; do
+        [[ -n "$app_dir" && -d "$app_dir" ]] || continue
+        [[ "$target_parent" -ef "$app_dir" ]] && return 0
+    done < <(uninstall_print_app_search_dirs)
+    return 1
+}
+
 uninstall_should_skip_app_path() {
     local app_path="$1"
 
@@ -624,6 +693,9 @@ uninstall_should_skip_app_path() {
                     return 0
                     ;;
             esac
+            if [[ -d "$resolved_target" ]] && uninstall_symlink_target_is_listed "$resolved_target"; then
+                return 0
+            fi
         fi
     fi
 
@@ -1914,7 +1986,7 @@ match_apps_by_name() {
         done
         while IFS= read -r lower_line; do
             lower_output+=("$lower_line")
-        done < <(printf '%s\n' "${lower_input[@]}" | /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null)
+        done < <(printf '%s\n' "${lower_input[@]}" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null)
         # tr stops at the first byte that is not valid in the locale, which
         # would leave every later app unmatched. Redo the names one by one
         # then, folding only ASCII for a name tr cannot read.
@@ -1922,7 +1994,7 @@ match_apps_by_name() {
             local lower_folded
             lower_output=()
             for lower_line in "${lower_input[@]}"; do
-                lower_folded=$(printf '%s\n' "$lower_line" | /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+                lower_folded=$(printf '%s\n' "$lower_line" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
                     lower_folded=$(printf '%s\n' "$lower_line" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
                 lower_output+=("$lower_folded")
             done
@@ -1949,7 +2021,8 @@ match_apps_by_name() {
         local every_word_exact=true
         local word word_lower word_hit word_idx
         for word in "${search_terms[@]}"; do
-            word_lower=$(echo "$word" | /usr/bin/tr '[:upper:]' '[:lower:]')
+            word_lower=$(printf '%s\n' "$word" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+                word_lower=$(printf '%s\n' "$word" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
             word_hit=false
             word_idx=0
             while [[ $word_idx -lt ${#apps_data[@]} ]]; do
@@ -1967,7 +2040,8 @@ match_apps_by_name() {
         if [[ "$every_word_exact" == "false" ]]; then
             local joined_lower joined_app joined_idx=0
             local -a joined_exact=()
-            joined_lower=$(echo "${search_terms[*]}" | /usr/bin/tr '[:upper:]' '[:lower:]')
+            joined_lower=$(printf '%s\n' "${search_terms[*]}" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+                joined_lower=$(printf '%s\n' "${search_terms[*]}" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
             for joined_app in "${apps_data[@]}"; do
                 if [[ "${app_names_lower[$joined_idx]}" == "$joined_lower" || "${app_dirs_lower[$joined_idx]}" == "$joined_lower" ]]; then
                     joined_exact+=("$joined_idx")
@@ -1994,7 +2068,8 @@ match_apps_by_name() {
 
     for search_term in "${search_terms[@]}"; do
         local search_lower
-        search_lower=$(echo "$search_term" | /usr/bin/tr '[:upper:]' '[:lower:]')
+        search_lower=$(printf '%s\n' "$search_term" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+            search_lower=$(printf '%s\n' "$search_term" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
         # Every comparison below quotes the query, so [, *, ? and \ already
         # match only themselves. Escaping them as well added backslashes the
         # names do not contain, and "Example [Beta]" matched nothing.
@@ -2049,6 +2124,48 @@ match_apps_by_name() {
                 fi
                 idx=$((idx + 1))
             done
+        fi
+
+        # `mo uninstall --list` prints the cask token as uninstall_name for
+        # Homebrew apps, so a token that names no app must still find its app.
+        if [[ "$found" == "false" ]]; then
+            local -a cask_indices=() cask_apps=()
+            local cask_app cask_line cask_app_path cask_token cask_rc
+            while IFS= read -r cask_line; do
+                [[ -n "$cask_line" ]] && cask_apps+=("$cask_line")
+            done < <(brew_cask_token_app_names "$search_lower")
+            if [[ ${#cask_apps[@]} -gt 0 ]]; then
+                idx=0
+                for app_data in "${apps_data[@]}"; do
+                    IFS='|' read -r _ cask_app_path _ <<< "$app_data"
+                    for cask_app in "${cask_apps[@]}"; do
+                        [[ "${cask_app_path##*/}" == "$cask_app" ]] || continue
+                        cask_rc=0
+                        cask_token=$(get_brew_cask_name "$cask_app_path" 2> /dev/null) || cask_rc=$?
+                        [[ $cask_rc -ge 128 ]] && return "$cask_rc"
+                        [[ $cask_rc -eq 0 && "$cask_token" == "$search_lower" ]] && cask_indices+=("$idx")
+                        break
+                    done
+                    idx=$((idx + 1))
+                done
+            fi
+            if [[ ${#cask_indices[@]} -gt 1 ]]; then
+                uninstall_warn_ambiguous_name "$search_term" "${cask_indices[@]}"
+                found=true
+            elif [[ ${#cask_indices[@]} -eq 1 ]]; then
+                idx="${cask_indices[0]}"
+                local already=false
+                local mi
+                for mi in "${matched_indices[@]+"${matched_indices[@]}"}"; do
+                    [[ -z "$mi" ]] && continue
+                    [[ "$mi" == "$idx" ]] && already=true && break
+                done
+                if [[ "$already" == "false" ]]; then
+                    selected_apps+=("${apps_data[$idx]}")
+                    matched_indices+=("$idx")
+                fi
+                found=true
+            fi
         fi
 
         if [[ "$found" == "false" ]]; then
