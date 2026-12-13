@@ -121,20 +121,29 @@ readonly MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC="${MOLE_UNINSTALL_INLINE_MD
 readonly MOLE_UNINSTALL_INLINE_DU_SIZE_TIMEOUT_SEC="${MOLE_UNINSTALL_INLINE_DU_SIZE_TIMEOUT_SEC:-2}"
 readonly MOLE_UNINSTALL_INLINE_DU_MAX_COLD_ROWS="${MOLE_UNINSTALL_INLINE_DU_MAX_COLD_ROWS:-20}"
 
+# Writes the size column text into the named variable. The app selector calls
+# this once per installed app, so it must not cost a subshell.
+uninstall_normalize_size_display_into() {
+    local __mole_out="$1"
+    local __mole_size="${2:-}"
+    local __mole_app_path="${3:-}"
+
+    if [[ -n "$__mole_app_path" ]] && uninstall_app_is_steam_launcher "$__mole_app_path"; then
+        printf -v "$__mole_out" '%s' "N/A (Steam-managed)"
+        return 0
+    fi
+
+    if [[ -z "$__mole_size" || "$__mole_size" == "0" || "$__mole_size" == "Unknown" ]]; then
+        printf -v "$__mole_out" '%s' "N/A"
+        return 0
+    fi
+    printf -v "$__mole_out" '%s' "$__mole_size"
+}
+
 uninstall_normalize_size_display() {
-    local size="${1:-}"
-    local app_path="${2:-}"
-
-    if [[ -n "$app_path" ]] && uninstall_app_is_steam_launcher "$app_path"; then
-        echo "N/A (Steam-managed)"
-        return 0
-    fi
-
-    if [[ -z "$size" || "$size" == "0" || "$size" == "Unknown" ]]; then
-        echo "N/A"
-        return 0
-    fi
-    echo "$size"
+    local __mole_display=""
+    uninstall_normalize_size_display_into __mole_display "${1:-}" "${2:-}"
+    echo "$__mole_display"
 }
 
 uninstall_normalize_last_used_display() {
@@ -2175,18 +2184,27 @@ match_apps_by_name() {
     done
 }
 
-# Escape a value for embedding in a single-line JSON string. Only handles
-# the chars that would break a one-line value: backslash, quote, and C0
-# whitespace. Bundle IDs / display names never contain control bytes worth
-# preserving in this output.
-uninstall_list_json_escape() {
-    local s="$1"
+# Escape a field for a JSON string without changing the filename it represents.
+uninstall_list_json_escape_into() {
+    local s="$1" LC_ALL=C
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
-    s="${s//$'\t'/ }"
-    s="${s//$'\r'/ }"
-    s="${s//$'\n'/ }"
-    printf '%s' "$s"
+
+    if [[ "$s" == *[$'\001'-$'\037']* ]]; then
+        local escaped="" char code i
+        for ((i = 0; i < ${#s}; i++)); do
+            char="${s:i:1}"
+            if [[ "$char" == [$'\001'-$'\037'] ]]; then
+                printf -v code '\\u%04x' "'$char"
+                escaped+="$code"
+            else
+                escaped+="$char"
+            fi
+        done
+        s="$escaped"
+    fi
+
+    printf -v "$2" '%s' "$s"
 }
 
 # Read-only listing: surface each installed app's display name, bundle id,
@@ -2248,6 +2266,7 @@ uninstall_list_apps() {
         printf '['
         local first=1
         local app_data
+        local json_app_name json_bundle_id json_uninstall_name json_app_path json_size_display
         for app_data in "${apps_data[@]+"${apps_data[@]}"}"; do
             IFS='|' read -r _ app_path app_name bundle_id size _ _ <<< "$app_data"
             local cask=""
@@ -2265,13 +2284,18 @@ uninstall_list_apps() {
             else
                 printf ',\n'
             fi
+            uninstall_list_json_escape_into "$app_name" json_app_name
+            uninstall_list_json_escape_into "$bundle_id" json_bundle_id
+            uninstall_list_json_escape_into "$uninstall_name" json_uninstall_name
+            uninstall_list_json_escape_into "$app_path" json_app_path
+            uninstall_list_json_escape_into "$size_display" json_size_display
             printf '  {"name": "%s", "bundle_id": "%s", "source": "%s", "uninstall_name": "%s", "path": "%s", "size": "%s"}' \
-                "$(uninstall_list_json_escape "$app_name")" \
-                "$(uninstall_list_json_escape "$bundle_id")" \
+                "$json_app_name" \
+                "$json_bundle_id" \
                 "$source_label" \
-                "$(uninstall_list_json_escape "$uninstall_name")" \
-                "$(uninstall_list_json_escape "$app_path")" \
-                "$(uninstall_list_json_escape "$size_display")"
+                "$json_uninstall_name" \
+                "$json_app_path" \
+                "$json_size_display"
         done
         if [[ $first -eq 0 ]]; then
             printf '\n'
@@ -2347,6 +2371,109 @@ uninstall_list_apps() {
     return 0
 }
 
+# Print a column-aligned summary table for matched or interactively selected apps.
+_uninstall_print_selected_summary() {
+    local header="$1"
+    local selection_count=${#selected_apps[@]}
+    [[ $selection_count -eq 0 ]] && return 0
+
+    echo -e "${BLUE}${ICON_CONFIRM}${NC} ${header}"
+
+    local index_width=${#selection_count}
+    local -a row_names=()
+    local -a row_sizes=()
+    local -a row_lasts=()
+    local max_name_display_width=0
+    local max_size_width=0
+    local max_last_width=0
+    local selected_app
+    for selected_app in "${selected_apps[@]}"; do
+        IFS='|' read -r _ app_path app_name _ size last_used _ <<< "$selected_app"
+        app_name=$(_uninstall_display_text "$app_name")
+        local name_width
+        name_width=$(get_display_width "$app_name")
+        [[ $name_width -gt $max_name_display_width ]] && max_name_display_width=$name_width
+        local size_display
+        size_display=$(uninstall_normalize_size_display "$size" "$app_path")
+        [[ ${#size_display} -gt $max_size_width ]] && max_size_width=${#size_display}
+        local last_display
+        last_display=$(uninstall_normalize_last_used_display "$last_used")
+        [[ ${#last_display} -gt $max_last_width ]] && max_last_width=${#last_display}
+    done
+    ((max_size_width < 5)) && max_size_width=5
+    ((max_last_width < 5)) && max_last_width=5
+    ((max_name_display_width < 16)) && max_name_display_width=16
+
+    local term_width
+    term_width=$(tput cols 2> /dev/null || echo 100)
+    local available_for_name=$((term_width - 16 - index_width - max_size_width - max_last_width))
+
+    local min_name_width=24
+    if [[ $term_width -ge 120 ]]; then
+        min_name_width=50
+    elif [[ $term_width -ge 100 ]]; then
+        min_name_width=42
+    elif [[ $term_width -ge 80 ]]; then
+        min_name_width=30
+    fi
+
+    local name_trunc_limit=$max_name_display_width
+    [[ $name_trunc_limit -lt $min_name_width ]] && name_trunc_limit=$min_name_width
+    [[ $name_trunc_limit -gt $available_for_name ]] && name_trunc_limit=$available_for_name
+    [[ $name_trunc_limit -gt 60 ]] && name_trunc_limit=60
+    [[ $name_trunc_limit -lt 1 ]] && name_trunc_limit=1
+
+    max_name_display_width=0
+
+    for selected_app in "${selected_apps[@]}"; do
+        IFS='|' read -r _ app_path app_name _ size last_used _ <<< "$selected_app"
+        app_name=$(_uninstall_display_text "$app_name")
+
+        local display_name
+        display_name=$(truncate_by_display_width "$app_name" "$name_trunc_limit")
+
+        local current_width
+        current_width=$(get_display_width "$display_name")
+        [[ $current_width -gt $max_name_display_width ]] && max_name_display_width=$current_width
+
+        local size_display
+        size_display=$(uninstall_normalize_size_display "$size" "$app_path")
+
+        local last_display
+        last_display=$(uninstall_normalize_last_used_display "$last_used")
+
+        row_names+=("$display_name")
+        row_sizes+=("$size_display")
+        row_lasts+=("$last_display")
+    done
+
+    ((max_name_display_width < 16)) && max_name_display_width=16
+
+    local i
+    for ((i = 0; i < selection_count; i++)); do
+        local name_cell="${row_names[$i]}"
+        local size_cell="${row_sizes[$i]}"
+        local last_cell="${row_lasts[$i]}"
+        local name_display_width
+        name_display_width=$(get_display_width "$name_cell")
+
+        # Get byte count for printf width calculation
+        local old_lc="${LC_ALL:-}"
+        export LC_ALL=C
+        local name_byte_count=${#name_cell}
+        if [[ -n "$old_lc" ]]; then
+            export LC_ALL="$old_lc"
+        else
+            unset LC_ALL
+        fi
+
+        local padding_needed=$((max_name_display_width - name_display_width))
+        local printf_name_width=$((name_byte_count + padding_needed))
+
+        printf "%*d. %-*s  %*s  |  Last: %s\n" "$index_width" "$((i + 1))" "$printf_name_width" "$name_cell" "$max_size_width" "$size_cell" "$last_cell"
+    done
+}
+
 main() {
     # Set current command for operation logging
     export MOLE_CURRENT_COMMAND="uninstall"
@@ -2363,9 +2490,15 @@ main() {
 
     # Parse flags and collect app name arguments
     local -a app_name_args=()
-    local list_mode=0
-    for arg in "$@"; do
+    local list_mode=0 arg
+    while [[ $# -gt 0 ]]; do
+        arg="$1"
+        shift
         case "$arg" in
+            --)
+                app_name_args+=("$@")
+                break
+                ;;
             "--help" | "-h")
                 show_uninstall_help
                 exit 0
@@ -2455,19 +2588,7 @@ main() {
         # the preview of what the other names selected.
         [[ "$MOLE_UNINSTALL_NAME_AMBIGUOUS" == true ]] || clear_screen
         local selection_count=${#selected_apps[@]}
-        echo -e "${BLUE}${ICON_CONFIRM}${NC} Matched ${selection_count} app(s):"
-        local index=1
-        for selected_app in "${selected_apps[@]}"; do
-            IFS='|' read -r _ app_path app_name _ size last_used _ <<< "$selected_app"
-            local safe_name
-            safe_name=$(mole_terminal_safe_text "$app_name")
-            local size_display
-            size_display=$(uninstall_normalize_size_display "$size" "$app_path")
-            local last_display
-            last_display=$(uninstall_normalize_last_used_display "$last_used")
-            printf "%d. %s  %s  |  Last: %s\n" "$index" "$safe_name" "$size_display" "$last_display"
-            ((index++))
-        done
+        _uninstall_print_selected_summary "Matched ${selection_count} app(s):"
 
         printf '\n'
         # One confirmation, not two: batch_uninstall_applications renders the
@@ -2591,89 +2712,7 @@ main() {
             echo "No apps selected"
             continue
         fi
-        echo -e "${BLUE}${ICON_CONFIRM}${NC} Selected ${selection_count} apps:"
-        local -a summary_rows=()
-        local max_name_display_width=0
-        local max_size_width=0
-        local max_last_width=0
-        for selected_app in "${selected_apps[@]}"; do
-            IFS='|' read -r _ app_path app_name _ size last_used _ <<< "$selected_app"
-            local name_width=$(get_display_width "$app_name")
-            [[ $name_width -gt $max_name_display_width ]] && max_name_display_width=$name_width
-            local size_display
-            size_display=$(uninstall_normalize_size_display "$size" "$app_path")
-            [[ ${#size_display} -gt $max_size_width ]] && max_size_width=${#size_display}
-            local last_display
-            last_display=$(uninstall_normalize_last_used_display "$last_used")
-            [[ ${#last_display} -gt $max_last_width ]] && max_last_width=${#last_display}
-        done
-        ((max_size_width < 5)) && max_size_width=5
-        ((max_last_width < 5)) && max_last_width=5
-        ((max_name_display_width < 16)) && max_name_display_width=16
-
-        local term_width=$(tput cols 2> /dev/null || echo 100)
-        local available_for_name=$((term_width - 17 - max_size_width - max_last_width))
-
-        local min_name_width=24
-        if [[ $term_width -ge 120 ]]; then
-            min_name_width=50
-        elif [[ $term_width -ge 100 ]]; then
-            min_name_width=42
-        elif [[ $term_width -ge 80 ]]; then
-            min_name_width=30
-        fi
-
-        local name_trunc_limit=$max_name_display_width
-        [[ $name_trunc_limit -lt $min_name_width ]] && name_trunc_limit=$min_name_width
-        [[ $name_trunc_limit -gt $available_for_name ]] && name_trunc_limit=$available_for_name
-        [[ $name_trunc_limit -gt 60 ]] && name_trunc_limit=60
-
-        max_name_display_width=0
-
-        for selected_app in "${selected_apps[@]}"; do
-            IFS='|' read -r epoch app_path app_name bundle_id size last_used size_kb <<< "$selected_app"
-            app_name=$(_uninstall_display_text "$app_name")
-
-            local display_name
-            display_name=$(truncate_by_display_width "$app_name" "$name_trunc_limit")
-
-            local current_width
-            current_width=$(get_display_width "$display_name")
-            [[ $current_width -gt $max_name_display_width ]] && max_name_display_width=$current_width
-
-            local size_display
-            size_display=$(uninstall_normalize_size_display "$size" "$app_path")
-
-            local last_display
-            last_display=$(uninstall_normalize_last_used_display "$last_used")
-
-            summary_rows+=("$display_name|$size_display|$last_display")
-        done
-
-        ((max_name_display_width < 16)) && max_name_display_width=16
-
-        local index=1
-        for row in "${summary_rows[@]}"; do
-            IFS='|' read -r name_cell size_cell last_cell <<< "$row"
-            local name_display_width
-            name_display_width=$(get_display_width "$name_cell")
-
-            # Get byte count for printf width calculation
-            local old_lc="${LC_ALL:-}"
-            export LC_ALL=C
-            local name_byte_count=${#name_cell}
-            if [[ -n "$old_lc" ]]; then
-                export LC_ALL="$old_lc"
-            else
-                unset LC_ALL
-            fi
-
-            local padding_needed=$((max_name_display_width - name_display_width))
-            local printf_name_width=$((name_byte_count + padding_needed))
-
-            printf "%d. %-*s  %*s  |  Last: %s\n" "$index" "$printf_name_width" "$name_cell" "$max_size_width" "$size_cell" "$last_cell"
-            ((index++))
-        done
+        _uninstall_print_selected_summary "Selected ${selection_count} apps:"
 
         batch_uninstall_applications
 
