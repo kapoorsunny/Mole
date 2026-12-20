@@ -472,28 +472,29 @@ clean_conda_metadata_caches() {
         return 0
     fi
 
-    if command -v conda > /dev/null 2>&1 && run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" conda --version > /dev/null 2>&1; then
-        # Conda also cleans custom pkgs_dirs. Validate the complete owner
-        # snapshot before authorizing a command that can touch all of them.
+    if command -v conda > /dev/null 2>&1; then
+        # Conda also cleans custom pkgs_dirs. Query `conda info --json` once to
+        # verify the binary and validate the complete owner snapshot together.
         local conda_info="" info_rc=0 roots_text="" root=""
         conda_info=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" conda info --json 2> /dev/null) || info_rc=$?
         mole_rc_signal "$info_rc" && return "$info_rc"
-        [[ $info_rc -eq 0 ]] || return 0
-        roots_text=$(_owner_json_path_list "$conda_info" pkgs_dirs) || return 0
-        conda_pkg_roots=()
-        while IFS= read -r root; do
-            conda_pkg_roots+=("$root")
-        done <<< "$roots_text"
-        conda_cache_whitelisted "${conda_pkg_roots[@]}" && return 0
-        for root in "${conda_pkg_roots[@]}"; do
-            local root_rc=0
-            owner_cache_root_is_safe "$root" || root_rc=$?
-            mole_rc_signal "$root_rc" && return "$root_rc"
-            [[ $root_rc -eq 0 ]] || return 0
-        done
-        clean_tool_cache "conda index/tarball/log caches" "${conda_pkg_roots[0]}" \
-            run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" conda clean --yes --index-cache --tarballs --logfiles || return $?
-        return 0
+        if [[ $info_rc -eq 0 ]]; then
+            roots_text=$(_owner_json_path_list "$conda_info" pkgs_dirs) || return 0
+            conda_pkg_roots=()
+            while IFS= read -r root; do
+                conda_pkg_roots+=("$root")
+            done <<< "$roots_text"
+            conda_cache_whitelisted "${conda_pkg_roots[@]}" && return 0
+            for root in "${conda_pkg_roots[@]}"; do
+                local root_rc=0
+                owner_cache_root_is_safe "$root" || root_rc=$?
+                mole_rc_signal "$root_rc" && return "$root_rc"
+                [[ $root_rc -eq 0 ]] || return 0
+            done
+            clean_tool_cache "conda index/tarball/log caches" "${conda_pkg_roots[0]}" \
+                run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" conda clean --yes --index-cache --tarballs --logfiles || return $?
+            return 0
+        fi
     fi
 
     local root
@@ -659,9 +660,21 @@ list_installed_pnpm_binaries() {
 
     local home_dir home_bin
     local -a seen_bins=("$bin")
+    local -a pnpm_homes=()
     for home_dir in "${PNPM_HOME:-}" "$HOME/Library/pnpm"; do
         [[ -n "$home_dir" ]] || continue
-        home_bin="${home_dir%/}/pnpm"
+        home_dir="${home_dir%/}"
+        [[ -n "$home_dir" ]] || continue
+        local seen_home home_already=false
+        if [[ ${#pnpm_homes[@]} -gt 0 ]]; then
+            for seen_home in "${pnpm_homes[@]}"; do
+                [[ "$seen_home" != "$home_dir" ]] || home_already=true
+            done
+        fi
+        [[ "$home_already" == false ]] || continue
+        pnpm_homes+=("$home_dir")
+
+        home_bin="$home_dir/pnpm"
         [[ -f "$home_bin" && -x "$home_bin" ]] || continue
         local seen_bin already=false
         for seen_bin in "${seen_bins[@]}"; do
@@ -681,6 +694,34 @@ list_installed_pnpm_binaries() {
                 printf '%s\n' "$version_dir/pnpm"
             fi
         done
+    fi
+
+    # pnpm 11+ caches packageManager-pinned pnpm binaries under
+    # <PNPM_HOME>/package-manager-store/v*/links/@pnpm/exe/<ver>/<hash>/bin/pnpm.
+    # Sort newest semver first so dedupe by store path hits the latest patch first.
+    local -a pms_entries=()
+    local pms_bin ver_dir ver
+    for home_dir in "${pnpm_homes[@]}"; do
+        [[ -d "$home_dir/package-manager-store" ]] || continue
+        for pms_bin in "$home_dir/package-manager-store"/v*/links/@pnpm/exe/*/*/bin/pnpm; do
+            [[ -f "$pms_bin" && -x "$pms_bin" ]] || continue
+            local seen_bin pms_already=false
+            for seen_bin in "${seen_bins[@]}"; do
+                [[ "$seen_bin" != "$pms_bin" ]] || pms_already=true
+            done
+            [[ "$pms_already" == false ]] || continue
+            seen_bins+=("$pms_bin")
+            ver_dir="${pms_bin%/*/*/*}"
+            ver="${ver_dir##*/}"
+            pms_entries+=("${ver}"$'\t'"${pms_bin}")
+        done
+    done
+    if [[ ${#pms_entries[@]} -gt 0 ]]; then
+        local _sorted_line
+        while IFS= read -r _sorted_line; do
+            [[ -n "$_sorted_line" ]] || continue
+            printf '%s\n' "${_sorted_line#*$'\t'}"
+        done < <(printf '%s\n' "${pms_entries[@]}" | LC_ALL=C sort -t . -k1,1nr -k2,2nr -k3,3nr)
     fi
 }
 
@@ -1113,8 +1154,8 @@ clean_clang_module_cache() {
 
 # Python/pip ecosystem caches.
 clean_dev_python() {
-    # Check pip3 is functional (not just macOS stub that triggers CLT install dialog)
-    if command -v pip3 > /dev/null 2>&1 && run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" pip3 --version > /dev/null 2>&1; then
+    # Check pip3 is functional and resolve its cache dir in a single Python launch
+    if command -v pip3 > /dev/null 2>&1; then
         local pip_cache_path pip_cache_rc=0
         pip_cache_path=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" pip3 cache dir 2> /dev/null) || pip_cache_rc=$?
         mole_rc_signal "$pip_cache_rc" && return "$pip_cache_rc"

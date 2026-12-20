@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -9,10 +10,16 @@ import (
 	"time"
 )
 
+var readOSProductVersionFunc func() (string, error)
+
 // collectHardwareStatic runs the slow subprocess half of the hardware card.
 // collectFull schedules it inside its concurrent burst; finishHardware fills
 // the fields that depend on that burst's memory and disk results.
 func collectHardwareStatic() HardwareInfo {
+	return collectHardwareStaticWith(nil)
+}
+
+func collectHardwareStaticWith(dp *displaysProfilerReader) HardwareInfo {
 	if runtime.GOOS != "darwin" {
 		return HardwareInfo{
 			Model:       "Unknown",
@@ -40,6 +47,12 @@ func collectHardwareStatic() HardwareInfo {
 	})
 
 	wg.Go(func() {
+		if readOSProductVersionFunc != nil {
+			if ver, err := readOSProductVersionFunc(); err == nil && strings.TrimSpace(ver) != "" {
+				osVersion = "macOS " + strings.TrimSpace(ver)
+				return
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 		defer cancel()
 		out, err := runCmd(ctx, "sw_vers", "-productVersion")
@@ -48,11 +61,17 @@ func collectHardwareStatic() HardwareInfo {
 		}
 	})
 
-	// Get refresh rate from display info (use mini detail to keep it fast).
+	// Get refresh rate from display info (reuses the shared SPDisplaysDataType read when provided).
 	wg.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		out, err := runCmd(ctx, "system_profiler", "-detailLevel", "mini", "SPDisplaysDataType")
+		var out string
+		var err error
+		if dp != nil {
+			out, err = dp.read()
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			out, err = runCmd(ctx, "system_profiler", "-detailLevel", "mini", "SPDisplaysDataType")
+		}
 		if err == nil {
 			refreshRate = parseRefreshRate(out)
 		}
@@ -107,21 +126,49 @@ func finishHardware(hw HardwareInfo, totalRAM uint64, disks []DiskStatus) Hardwa
 
 // parseRefreshRate extracts the highest refresh rate from system_profiler display output.
 func parseRefreshRate(output string) string {
+	// The shared GPU probe returns JSON. Monitor names can advertise a
+	// higher refresh rate than the active mode.
+	if strings.HasPrefix(strings.TrimSpace(output), "{") {
+		var report struct {
+			GPUs []struct {
+				Displays []struct {
+					Resolution string `json:"_spdisplays_resolution"`
+					Mode       string `json:"spdisplays_resolution"`
+					Refresh    string `json:"spdisplays_refresh-rate"`
+				} `json:"spdisplays_ndrvs"`
+			} `json:"SPDisplaysDataType"`
+		}
+		if json.Unmarshal([]byte(output), &report) != nil {
+			return ""
+		}
+		var modes []string
+		for _, gpu := range report.GPUs {
+			for _, display := range gpu.Displays {
+				modes = append(modes, display.Resolution, display.Mode, display.Refresh)
+			}
+		}
+		output = strings.Join(modes, "\n")
+	}
 	maxHz := 0
 
 	for line := range strings.Lines(output) {
+		// In the text probe a display name is a section heading.
+		if strings.HasSuffix(strings.TrimSpace(line), ":") {
+			continue
+		}
 		lower := strings.ToLower(line)
 		// Look for patterns like "@ 60Hz", "@ 60.00Hz", or "Refresh Rate: 120 Hz".
 		if strings.Contains(lower, "hz") {
 			fields := strings.Fields(lower)
 			for i, field := range fields {
-				if field == "hz" && i > 0 {
+				cleanField := strings.TrimRight(field, `",`)
+				if cleanField == "hz" && i > 0 {
 					if hz := parseInt(fields[i-1]); hz > maxHz && hz < 500 {
 						maxHz = hz
 					}
 					continue
 				}
-				if numStr, ok := strings.CutSuffix(field, "hz"); ok {
+				if numStr, ok := strings.CutSuffix(cleanField, "hz"); ok {
 					if numStr == "" && i > 0 {
 						numStr = fields[i-1]
 					}
