@@ -21,6 +21,37 @@ setup() {
     mkdir -p "$HOME"
 }
 
+@test "check.sh checks nested library scripts for ShellCheck and Bash 3.2 escapes" {
+    local root="$BATS_TEST_TMPDIR/nested" script
+    script="$root/lib/one/two/nested file.sh"
+    mkdir -p "$root"/{scripts,bin,lib/one/two,tests}
+    # Stop before unrelated Python audits and stub out the Go checks.
+    sed '/^# Same body, different name/,$d' "$PROJECT_ROOT/scripts/check.sh" > "$root/scripts/check.sh"
+    printf '#!/bin/bash\nexit 0\n' > "$root/bin/golangci-lint"
+    chmod +x "$root/bin/golangci-lint"
+    local file
+    for file in mole install.sh bin/example.sh lib/one/example.sh; do
+        printf '#!/bin/bash\n' > "$root/$file"
+    done
+    cat > "$root/bin/shellcheck" <<'SH'
+#!/bin/bash
+for file in "$@"; do
+    if [[ "$file" == "lib/one/two/nested file.sh" ]]; then
+        echo "checked nested file"
+        exit 1
+    fi
+done
+exit 0
+SH
+    chmod +x "$root/bin/shellcheck"
+    printf '%s\n' "value=\$'\\u200d'" > "$script"
+    run env PATH="$root/bin:$PATH" /bin/bash "$root/scripts/check.sh" --no-format
+    [ "$status" -eq 1 ] && [[ "$output" == *"checked nested file"* ]] || { echo "$output"; return 1; }
+    printf '#!/bin/bash\nexit 0\n' > "$root/bin/shellcheck"
+    run env PATH="$root/bin:$PATH" /bin/bash "$root/scripts/check.sh" --no-format
+    [ "$status" -eq 1 ] && [[ "$output" == *"nested file.sh:1:"* ]] || { echo "$output"; return 1; }
+}
+
 @test "check.sh --help shows usage information" {
     run "$PROJECT_ROOT/scripts/check.sh" --help
     [ "$status" -eq 0 ]
@@ -921,6 +952,8 @@ incident_ledger() {
         "Fixed is not a commit=${good/$head/later}"
         "Introduced is not a commit=${good/unknown/soon}"
         "Reported is not a date=${good/2026-10-26/Oct 26}"
+        "Reported is not a date=${good/2026-10-26/2025-02-29}"
+        "Symptom is empty=${good/A defect/ }"
         "I-01 repeats=$good"$'\n'"$good"
         "expected 7 cells=${good/ unit |/}"
     )
@@ -934,6 +967,13 @@ incident_ledger() {
         [[ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]] || { echo "$expected: $output"; return 1; }
         [[ "$output" == *"$expected"* ]] || { echo "$expected: $output"; return 1; }
     done
+}
+
+@test "incident audit rejects a missing Incidents heading" {
+    printf '## Archive\n' > "$BATS_TEST_TMPDIR/incidents.md"
+    run python3 "$PROJECT_ROOT/scripts/audit_incidents.py" --ledger "$BATS_TEST_TMPDIR/incidents.md"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"missing ## Incidents"* ]]
 }
 
 @test "incident audit finds Bats, Go and Python tests and gate scripts as catchers" {
@@ -1210,4 +1250,10 @@ MOCK
     run /bin/bash "$root/scripts/audit.sh"
     [ "$status" -eq 1 ] || { echo "$output"; return 1; }
     [[ "$output" == *"inventory incomplete"* && "$output" == *"org.example.deep"* ]] || return 1
+}
+
+@test "audit regression for assertion comments" {
+    run python3 -B "$PROJECT_ROOT/tests/test_audit_bats_comments.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Ran "* ]]
 }
