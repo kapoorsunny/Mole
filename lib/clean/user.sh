@@ -501,7 +501,8 @@ clean_user_essentials() {
             case "${user_cache_target##*/}" in
                 # The Browsers row owns Ardia's Chromium caches. Keep its Sparkle state.
                 # TypeScript's typings cache is owned by clean_dev_frontend with editor guards.
-                Google | mbx | Homebrew | com.ardia.browser | typescript | TypeScript) continue ;;
+                # mise's is owned by clean_dev_mise: its own command, or a running-owner check.
+                Google | mbx | mise | Homebrew | com.ardia.browser | typescript | TypeScript) continue ;;
             esac
             # Another Chromium browser keeps its live cache in a plain folder
             # here the way Chrome does under Google; leave it while that
@@ -1030,6 +1031,14 @@ is_brave_browser_running() {
 
 is_chromium_running() {
     mole_pgrep_any -x "Chromium"
+}
+
+is_helium_browser_running() {
+    mole_pgrep_any -x "Helium"
+}
+
+_helium_service_worker_delete_guard_allows() {
+    mole_clean_process_guard is_helium_browser_running "Helium started"
 }
 
 _firefox_process_state() {
@@ -2611,14 +2620,31 @@ clean_browsers() {
     fi
     # Helium Browser.
     if [[ -d ~/Library/Application\ Support/net.imput.helium ]]; then
-        safe_clean ~/Library/Caches/net.imput.helium/* "Helium cache"
-        safe_clean ~/Library/Application\ Support/net.imput.helium/*/GPUCache/* "Helium GPU cache"
-        safe_clean ~/Library/Application\ Support/net.imput.helium/component_crx_cache/* "Helium component cache"
-        safe_clean ~/Library/Application\ Support/net.imput.helium/extensions_crx_cache/* "Helium extensions cache"
-        safe_clean ~/Library/Application\ Support/net.imput.helium/GrShaderCache/* "Helium shader cache"
-        safe_clean ~/Library/Application\ Support/net.imput.helium/GraphiteDawnCache/* "Helium Dawn cache"
-        safe_clean ~/Library/Application\ Support/net.imput.helium/ShaderCache/* "Helium shader cache"
-        safe_clean ~/Library/Application\ Support/net.imput.helium/*/Application\ Cache/* "Helium app cache"
+        if mole_cleanup_targets_exist "$HOME/Library/Caches/net.imput.helium"/*; then
+            if mole_clean_process_guard is_helium_browser_running "Helium started"; then
+                _user_safe_clean_process_guarded is_helium_browser_running "Helium" "Helium cache" \
+                    ~/Library/Caches/net.imput.helium/* "Helium cache" || true
+            else
+                mole_report_guard_stop "Helium cache" mole_defer_cleanup_family "Helium"
+            fi
+        fi
+        local _helium_profile
+        if mole_clean_process_guard is_helium_browser_running "Helium started"; then
+            safe_clean ~/Library/Application\ Support/net.imput.helium/*/GPUCache/* "Helium GPU cache"
+            safe_clean ~/Library/Application\ Support/net.imput.helium/component_crx_cache/* "Helium component cache"
+            safe_clean ~/Library/Application\ Support/net.imput.helium/extensions_crx_cache/* "Helium extensions cache"
+            safe_clean ~/Library/Application\ Support/net.imput.helium/GrShaderCache/* "Helium shader cache"
+            safe_clean ~/Library/Application\ Support/net.imput.helium/GraphiteDawnCache/* "Helium Dawn cache"
+            safe_clean ~/Library/Application\ Support/net.imput.helium/ShaderCache/* "Helium shader cache"
+            safe_clean ~/Library/Application\ Support/net.imput.helium/*/Application\ Cache/* "Helium app cache"
+            for _helium_profile in "$HOME/Library/Application Support/net.imput.helium"/*/; do
+                [[ -d "$_helium_profile" ]] || continue
+                clean_service_worker_cache "Helium" "${_helium_profile%/}/Service Worker/CacheStorage" \
+                    _helium_service_worker_delete_guard_allows
+            done
+        else
+            mole_report_guard_stop "Helium profile caches" debug_log "Helium is running, skipping Helium profile caches"
+        fi
     fi
     # Yandex Browser.
     if [[ -d ~/Library/Application\ Support/Yandex ]]; then

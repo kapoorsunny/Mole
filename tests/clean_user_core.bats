@@ -368,6 +368,34 @@ EOF
     rm -rf "$test_home"
 }
 
+@test "clean_user_essentials leaves the mise cache root to its guarded developer row" {
+    # clean_dev_mise checks for a running mise off PATH; the sweep does not.
+    local test_home="$HOME/mise-cache-home"
+    mkdir -p "$test_home/Library/Caches/mise/node" \
+        "$test_home/Library/Caches/ordinary-app/junk"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+DRY_RUN=true
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+safe_clean() { :; }
+record_dry_run_cleanup_target() { printf 'CLEAN=%s|%s\n' "$description" "$1"; }
+clean_user_essentials
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"User app cache|$test_home/Library/Caches/mise"* ]] || return 1
+    [[ "$output" == *"User app cache|$test_home/Library/Caches/ordinary-app"* ]] || return 1
+    rm -rf "$test_home"
+}
+
 @test "clean_user_essentials leaves the Homebrew cache root to brew cleanup (#2110)" {
     # api/ holds the formula and cask name lists zsh completion rebuilds from.
     local test_home="$HOME/brew-cache-home"
@@ -6367,4 +6395,73 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == *"SIGNAL_RC=130"* ]] || { echo "$output"; return 1; }
     rm -rf "$batch_home"
+}
+
+@test "clean_browsers cleans Helium Service Worker CacheStorage while guarding running Helium and preserving ScriptCache/Database (#2640)" {
+    local test_home="$HOME/helium-sw-home"
+    local helium_root="$test_home/Library/Application Support/net.imput.helium"
+    mkdir -p \
+        "$test_home/Library/Caches/net.imput.helium/Default/Cache" \
+        "$helium_root/Default/Service Worker/CacheStorage/origin1/cacheA" \
+        "$helium_root/Default/Service Worker/CacheStorage/origin_keep/cacheB" \
+        "$helium_root/Default/Service Worker/ScriptCache" \
+        "$helium_root/Default/Service Worker/Database" \
+        "$helium_root/Profile 1/Service Worker/CacheStorage/origin2/cacheC"
+    printf 'http-cache\n' > "$test_home/Library/Caches/net.imput.helium/Default/Cache/data_0"
+    printf 'https://example.com/\n' > "$helium_root/Default/Service Worker/CacheStorage/origin1/index.txt"
+    printf 'cached-bytes\n' > "$helium_root/Default/Service Worker/CacheStorage/origin1/cacheA/entry"
+    printf 'https://app.capcut.com/\n' > "$helium_root/Default/Service Worker/CacheStorage/origin_keep/index.txt"
+    printf 'protected-bytes\n' > "$helium_root/Default/Service Worker/CacheStorage/origin_keep/cacheB/entry"
+    printf 'script-bytes\n' > "$helium_root/Default/Service Worker/ScriptCache/script"
+    printf 'db-bytes\n' > "$helium_root/Default/Service Worker/Database/db"
+    printf 'https://example.org/\n' > "$helium_root/Profile 1/Service Worker/CacheStorage/origin2/index.txt"
+    printf 'profile1-bytes\n' > "$helium_root/Profile 1/Service Worker/CacheStorage/origin2/cacheC/entry"
+
+    # While Helium is running, neither Caches nor Service Worker/CacheStorage is removed.
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/caches.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+pgrep() { [[ "$*" == "-x Helium" ]]; }
+safe_clean() { echo "SAFE_CLEAN:${!#}"; }
+defer_cleanup_family() { echo "DEFER:$1"; }
+note_activity() { :; }
+DRY_RUN=false
+clean_browsers
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER:Helium"* ]] || { echo "$output"; return 1; }
+    [ -f "$test_home/Library/Caches/net.imput.helium/Default/Cache/data_0" ] || return 1
+    [ -d "$helium_root/Default/Service Worker/CacheStorage/origin1/cacheA" ] || return 1
+    [ -d "$helium_root/Profile 1/Service Worker/CacheStorage/origin2/cacheC" ] || return 1
+
+    # When Helium is closed, CacheStorage entries clean across profiles while
+    # protected domains, ScriptCache, and Database stay untouched.
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+source "$PROJECT_ROOT/lib/clean/caches.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+pgrep() { return 1; }
+safe_clean() { echo "SAFE_CLEAN:${!#}"; }
+note_activity() { :; }
+DRY_RUN=false
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_browsers
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Helium cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"Helium Service Worker"* ]] || { echo "$output"; return 1; }
+    [ ! -e "$test_home/Library/Caches/net.imput.helium/Default/Cache/data_0" ] || return 1
+    [ ! -e "$helium_root/Default/Service Worker/CacheStorage/origin1/cacheA" ] || return 1
+    [ ! -e "$helium_root/Profile 1/Service Worker/CacheStorage/origin2/cacheC" ] || return 1
+    [ -f "$helium_root/Default/Service Worker/CacheStorage/origin_keep/cacheB/entry" ] || return 1
+    [ -f "$helium_root/Default/Service Worker/ScriptCache/script" ] || return 1
+    [ -f "$helium_root/Default/Service Worker/Database/db" ] || return 1
+    rm -rf "$test_home"
 }
