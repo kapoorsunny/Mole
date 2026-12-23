@@ -313,6 +313,8 @@ EOF
     mkdir -p \
         "$test_home/Library/Caches/Google/Chrome/Default/Cache" \
         "$test_home/Library/Caches/com.ardia.browser/org.sparkle-project.Sparkle" \
+        "$test_home/Library/Caches/Dew/Accounts" \
+        "$test_home/Library/Caches/com.dewbrowser.macos/org.sparkle-project.Sparkle" \
         "$test_home/Library/Caches/ordinary-app/junk"
 
     run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
@@ -334,6 +336,8 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" != *"User app cache|$test_home/Library/Caches/Google"* ]] || return 1
     [[ "$output" != *"User app cache|$test_home/Library/Caches/com.ardia.browser"* ]] || return 1
+    [[ "$output" != *"User app cache|$test_home/Library/Caches/Dew"* ]] || return 1
+    [[ "$output" != *"User app cache|$test_home/Library/Caches/com.dewbrowser.macos"* ]] || return 1
     [[ "$output" == *"User app cache|$test_home/Library/Caches/ordinary-app"* ]] || return 1
     rm -rf "$test_home"
 }
@@ -3776,6 +3780,52 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "Dew cleanup waits for Dew to quit and keeps its Accounts folder (#2652)" {
+    run env HOME="$HOME/dew-test" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+cache="$HOME/Library/Caches/Dew"
+updater="$HOME/Library/Caches/com.dewbrowser.macos/org.sparkle-project.Sparkle"
+mkdir -p "$cache/fsCachedData" "$cache/Accounts/one" "$updater" "$HOME/Library/Application Support/Dew"
+for file in "$cache/Cache.db" "$cache/fsCachedData/entry" "$cache/Accounts/one/entry" \
+    "$updater/entry" "$HOME/Library/Application Support/Dew/entry"; do
+    printf payload > "$file"
+done
+present() { [[ -f "$cache/Cache.db" && -f "$cache/fsCachedData/entry" && -f "$updater/entry" ]]; }
+pgrep() { return "$owner_state"; }
+# Without admin access an open-state probe cannot answer; this case has it closed.
+_mole_sqlite_database_in_use() { return 1; }
+mole_defer_cleanup_family() { echo "DEFER=$1"; }
+DRY_RUN=false
+for owner_state in 0 2; do
+    echo "OWNER=$owner_state"
+    clean_browsers
+    present || exit 1
+done
+owner_state=1
+echo "PREVIEW"
+DRY_RUN=true
+clean_browsers
+present || exit 1
+echo "REAL"
+DRY_RUN=false
+clean_browsers
+[[ ! -e "$cache/Cache.db" && ! -e "$cache/fsCachedData" && ! -e "$updater" ]] || exit 1
+[[ -f "$cache/Accounts/one/entry" && -f "$HOME/Library/Application Support/Dew/entry" ]] || exit 1
+echo "KEPT_ONLY"
+owner_state=0
+clean_browsers
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local running="${output#*OWNER=0}" preview="${output#*PREVIEW}" real="${output#*REAL}"
+    [[ "${running%%OWNER=2*}" == *"DEFER=Dew"* ]] || { echo "$output"; return 1; }
+    [[ "${preview%%REAL*}" == *"Dew cache"*"dry"* ]] || { echo "$output"; return 1; }
+    [[ "${real%%KEPT_ONLY*}" == *"Dew cache"* ]] || { echo "$output"; return 1; }
+    # Only the Accounts folder is left, so a running Dew has nothing to wait for.
+    [[ "${output#*KEPT_ONLY}" != *"Dew"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_browsers covers Arc User Data layout" {
     mkdir -p "$HOME/Library/Application Support/Arc/User Data/Default/Service Worker/ScriptCache"
 
@@ -4816,7 +4866,7 @@ EOF
         [ -d "$review_home/custom-fvm/versions/3.44.0" ]
 }
 
-@test "large files links each review label to its full path" {
+@test "large files shows where each row is and closes with how to look inside" {
     local review_home="$HOME/large-review-short-path"
     mkdir -p "$review_home/Library/Application Support/MobileSync/Backup/00008150-DEVICE" "$review_home/.gradle/caches"
 
@@ -4835,7 +4885,7 @@ run_with_timeout() {
     shift
     "$@"
 }
-# A terminal that renders links: the label carries the path, no path field.
+# A terminal that renders links still spells the path out, as a link.
 MOLE_ANSI_SUPPORTED_CACHE=0
 check_large_file_candidates
 echo "--- plain"
@@ -4847,11 +4897,10 @@ EOF
     local linked plain
     linked=$(printf '%s\n' "$output" | sed -n '1,/^--- plain/p')
     plain=$(printf '%s\n' "$output" | sed -n '/^--- plain/,$p')
-    [[ "$linked" == *"LINK<$review_home/Library/Application Support/MobileSync/Backup>TEXT<iOS backups>"* ]] || { echo "$output"; return 1; }
-    [[ "$linked" == *"LINK<$review_home/.gradle/caches>TEXT<Gradle caches>"* ]] || { echo "$output"; return 1; }
-    [[ "$linked" != *"TEXT<>"* ]] || { echo "$output"; return 1; }
-    # Without links the path stays visible as the last field.
-    [[ "$plain" == *"Gradle caches"*"LINK<$review_home/.gradle/caches>TEXT<>"* ]] || { echo "$output"; return 1; }
+    [[ "$linked" == *"iOS backups · "*"updated 20"*"LINK<$review_home/Library/Application Support/MobileSync/Backup>TEXT<~/Library/Application Support/MobileSync/Backup>"* ]] || { echo "$output"; return 1; }
+    [[ "$linked" == *"Gradle caches"*"LINK<$review_home/.gradle/caches>TEXT<~/.gradle/caches>"* ]] || { echo "$output"; return 1; }
+    [[ "$plain" == *"Gradle caches"*"LINK<$review_home/.gradle/caches>"* ]] || { echo "$output"; return 1; }
+    [ "$(grep -c 'Kept for you to review · mo analyze <path>' <<< "$plain")" -eq 1 ] || { echo "$output"; return 1; }
 }
 
 @test "large files reports backup app snapshots without Time Machine (#1916)" {

@@ -500,9 +500,10 @@ clean_user_essentials() {
             # `brew cleanup` for downloads, like Mole Mac's downloads-only row.
             case "${user_cache_target##*/}" in
                 # The Browsers row owns Ardia's Chromium caches. Keep its Sparkle state.
+                # It owns Dew's caches, one of which holds an Accounts folder.
                 # TypeScript's typings cache is owned by clean_dev_frontend with editor guards.
                 # mise's is owned by clean_dev_mise: its own command, or a running-owner check.
-                Google | mbx | mise | Homebrew | com.ardia.browser | typescript | TypeScript) continue ;;
+                Google | mbx | mise | Homebrew | com.ardia.browser | Dew | com.dewbrowser.macos | typescript | TypeScript) continue ;;
             esac
             # Another Chromium browser keeps its live cache in a plain folder
             # here the way Chrome does under Google; leave it while that
@@ -1035,6 +1036,11 @@ is_chromium_running() {
 
 is_helium_browser_running() {
     mole_pgrep_any -x "Helium"
+}
+
+# Dew's Chromium helpers run from inside the app bundle.
+is_dew_browser_running() {
+    mole_pgrep_any -x "Dew" -f '/Dew[.]app/'
 }
 
 _helium_service_worker_delete_guard_allows() {
@@ -2447,6 +2453,37 @@ _clean_ardia_browser_caches() {
     [[ $rc -le 1 ]] || return "$rc"
 }
 
+# Dew keeps its HTTP cache beside an Accounts folder whose contents are
+# unverified and may hold sign-in state, so that folder stays (#2652). Its
+# Sparkle cache waits for Dew too: the sweep's owner check cannot match
+# com.dewbrowser.macos to a process run from Dew.app.
+_clean_dew_browser_cache() {
+    local cache="$HOME/Library/Caches/Dew"
+    local updater="$HOME/Library/Caches/com.dewbrowser.macos"
+
+    local item
+    local -a targets=()
+    if [[ ! -L "$cache" ]]; then
+        for item in "$cache"/*; do
+            case "${item##*/}" in
+                [Aa][Cc][Cc][Oo][Uu][Nn][Tt][Ss]) continue ;;
+            esac
+            [[ -e "$item" ]] || continue
+            targets+=("$item")
+        done
+    fi
+    # Whole, as the sweep takes it: the Sparkle folder inside is protected alone.
+    [[ -d "$updater" && ! -L "$updater" ]] && targets+=("$updater")
+    [[ ${#targets[@]} -gt 0 ]] || return 0
+    mole_cleanup_targets_exist "${targets[@]}" || return 0
+    if mole_clean_process_guard is_dew_browser_running "Dew started"; then
+        _user_safe_clean_process_guarded is_dew_browser_running "Dew" "Dew cache" \
+            "${targets[@]}" "Dew cache" || true
+    else
+        mole_report_guard_stop "Dew cache" mole_defer_cleanup_family "Dew"
+    fi
+}
+
 # Browser caches (Safari/Chrome/Edge/Firefox).
 clean_browsers() {
     # Refusal reason for the browser process guards below.
@@ -2516,6 +2553,7 @@ clean_browsers() {
     fi
     safe_clean ~/Library/Caches/com.microsoft.edgemac/* "Edge cache"
     _clean_ardia_browser_caches || return $?
+    _clean_dew_browser_cache
     # Arc Browser.
     if [[ -d ~/Library/Application\ Support/Arc ]]; then
         safe_clean ~/Library/Caches/company.thebrowser.Browser/* "Arc cache"
@@ -3894,14 +3932,14 @@ report_agent_worktree_candidates() {
         # The caller's "Scanning large files..." spinner is still running;
         # printing over it glues the row onto the spinner frame.
         stop_section_spinner
-        # The linked label no longer shows the path, so name whose they are:
-        # the project for <project>/.claude/worktrees, else the owning app.
+        # Name whose they are: the project for <project>/.claude/worktrees, else the owning app.
         local owner="${container%/*}"
         owner="${owner%/*}"
         owner="${owner##*/}"
         [[ "$container" == */.codex/worktrees ]] && owner="Codex"
         [[ "$container" == */.t3/worktrees ]] && owner="T3 Code"
-        mole_review_row "AI agent worktrees" "$container" "$(bytes_to_human "$((size_kb * 1024))")" "$owner"
+        mole_review_row "AI agent worktrees" "$container" "$(bytes_to_human "$((size_kb * 1024))")" "$owner" path
+        _MOLE_WORKTREE_ROW_SHOWN=true
         note_activity
         start_section_spinner "Scanning large files..."
     }
@@ -4215,6 +4253,7 @@ check_large_file_candidates() {
 _check_large_file_candidates_body() {
     local threshold_kb=$((1024 * 1024)) # 1GB
     local found_any=false
+    local found_path=false
     local size_rc=0
 
     _large_candidate_size_kb() {
@@ -4274,7 +4313,9 @@ _check_large_file_candidates_body() {
         local listing="" count=0
         case "$kind" in
             date)
-                _large_dir_newest_date "$path"
+                local newest_date=""
+                newest_date=$(_large_dir_newest_date "$path") || return 1
+                printf 'updated %s' "$newest_date"
                 ;;
             projects)
                 listing=$(_large_dir_children "$path" 1 '*') || return 1
@@ -4340,8 +4381,9 @@ _check_large_file_candidates_body() {
         local path="$3"
         local fact="${4:-}"
         stop_section_spinner
-        mole_review_row "$label" "$path" "$size_human" "$fact"
+        mole_review_row "$label" "$path" "$size_human" "$fact" path
         found_any=true
+        found_path=true
         start_section_spinner "Scanning large files..."
     }
 
@@ -4654,9 +4696,15 @@ _check_large_file_candidates_body() {
     fi
 
     _large_prefetch_worktree_wait
+    _MOLE_WORKTREE_ROW_SHOWN=false
     report_agent_worktree_candidates "$_lp_worktree_listing"
 
     stop_section_spinner
+
+    # The rows only say what is there, so close with the one way to look inside.
+    if [[ "$found_path" == "true" || "$_MOLE_WORKTREE_ROW_SHOWN" == "true" ]]; then
+        printf '  %s\n' "${GRAY}Kept for you to review · mo analyze <path>${NC}"
+    fi
 
     unset -f _report_large_unused_jetbrains_dirs _large_candidate_size_kb _large_dir_newest_date _report_large_review_dir _report_large_review_row _report_large_or_stop
 
