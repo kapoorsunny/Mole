@@ -431,15 +431,19 @@ func (p *diskPlistProbe) containerFreeBytes() (uint64, error) {
 // to Bavail, so this equals the (Blocks-Bfree)*Bsize figure gopsutil returned
 // before. Other platforms keep gopsutil's values, where Used still excludes
 // the filesystem reserve.
-func rawDiskUsage(goos string, usage *disk.UsageStat) (used uint64, usedPercent float64) {
+func rawDiskUsage(goos string, usage *disk.UsageStat) (uint64, float64) {
 	if goos != "darwin" {
 		return usage.Used, usage.UsedPercent
 	}
-	if usage.Total == 0 || usage.Free >= usage.Total {
+	return diskUsageFromFree(usage.Total, usage.Free)
+}
+
+func diskUsageFromFree(total, free uint64) (uint64, float64) {
+	if free >= total {
 		return 0, 0
 	}
-	used = usage.Total - usage.Free
-	return used, float64(used) / float64(usage.Total) * 100.0
+	used := total - free
+	return used, float64(used) / float64(total) * 100.0
 }
 
 // diskTotalCache keeps each volume's corrected total between full passes.
@@ -512,7 +516,7 @@ func correctDiskTotalBytesWithProbe(rawTotal uint64, probe *diskPlistProbe) uint
 // "used". Uses a three-tier fallback:
 //  1. Finder via osascript (startup disk only), exact match with macOS Finder
 //  2. diskutil APFSContainerFree, corrects APFS snapshot space
-//  3. Raw gopsutil values, original statfs-based calculation
+//  3. statfs free space against the reported total
 func correctAPFSDiskUsageWithProbe(mountpoint string, total, rawUsed, rawFree uint64, probe *diskPlistProbe) (used uint64, usedPercent float64, purgeable uint64) {
 	// Tier 1: Finder via osascript (startup disk at "/" only).
 	if mountpoint == "/" && commandExists("osascript") {
@@ -528,17 +532,19 @@ func correctAPFSDiskUsageWithProbe(mountpoint string, total, rawUsed, rawFree ui
 	if commandExists("diskutil") {
 		if containerFree, err := probe.containerFreeBytes(); err == nil && containerFree <= total {
 			corrected := total - containerFree
-			// Only apply if it meaningfully differs (>1GB) from raw to avoid noise.
-			if rawUsed > corrected && rawUsed-corrected > 1<<30 {
+			// Ignore small differences unless statfs used exceeds capacity.
+			used = rawUsed
+			if rawUsed > total || (rawUsed > corrected && rawUsed-corrected > 1<<30) {
 				used = corrected
-				usedPercent = float64(used) / float64(total) * 100.0
-				return used, usedPercent, 0
 			}
+			return used, float64(used) / float64(total) * 100.0, 0
 		}
 	}
 
-	// Tier 3: fall back to raw gopsutil values.
-	return rawUsed, float64(rawUsed) / float64(total) * 100.0, 0
+	// Tier 3: statfs may have counted used bytes against a doubled total.
+	// Pair its free space with the same capacity we report to the caller.
+	used, usedPercent = diskUsageFromFree(total, rawFree)
+	return used, usedPercent, 0
 }
 
 // finderPurgeableBytes returns the purgeable portion of Finder's free space:
@@ -681,41 +687,37 @@ func uint64AbsDiff(a, b uint64) uint64 {
 
 func (c *Collector) collectDiskIO(now time.Time) DiskIOStatus {
 	counters, err := disk.IOCounters()
-	if err != nil || len(counters) == 0 {
+	if err != nil {
+		return DiskIOStatus{}
+	}
+	return c.diskIORates(now, counters)
+}
+
+func (c *Collector) diskIORates(now time.Time, counters map[string]disk.IOCountersStat) DiskIOStatus {
+	// Take ownership of the fresh map from disk.IOCounters. A new or
+	// returning disk can already have a large byte count from before this interval.
+	prev, last := c.prevDiskIO, c.lastDiskAt
+	c.prevDiskIO, c.lastDiskAt = counters, now
+	if len(prev) == 0 {
 		return DiskIOStatus{}
 	}
 
-	var total disk.IOCountersStat
-	for _, v := range counters {
-		total.ReadBytes += v.ReadBytes
-		total.WriteBytes += v.WriteBytes
+	var readBytes, writeBytes uint64
+	for name, cur := range counters {
+		if old, ok := prev[name]; ok {
+			readBytes += counterDelta(cur.ReadBytes, old.ReadBytes)
+			writeBytes += counterDelta(cur.WriteBytes, old.WriteBytes)
+		}
 	}
 
-	if c.lastDiskAt.IsZero() {
-		c.prevDiskIO = total
-		c.lastDiskAt = now
-		return DiskIOStatus{}
-	}
-
-	elapsed := now.Sub(c.lastDiskAt).Seconds()
+	elapsed := now.Sub(last).Seconds()
 	if elapsed <= 0 {
 		elapsed = 1
 	}
-
-	readRate := float64(counterDelta(total.ReadBytes, c.prevDiskIO.ReadBytes)) / 1024 / 1024 / elapsed
-	writeRate := float64(counterDelta(total.WriteBytes, c.prevDiskIO.WriteBytes)) / 1024 / 1024 / elapsed
-
-	c.prevDiskIO = total
-	c.lastDiskAt = now
-
-	if readRate < 0 {
-		readRate = 0
+	return DiskIOStatus{
+		ReadRate:  float64(readBytes) / 1024 / 1024 / elapsed,
+		WriteRate: float64(writeBytes) / 1024 / 1024 / elapsed,
 	}
-	if writeRate < 0 {
-		writeRate = 0
-	}
-
-	return DiskIOStatus{ReadRate: readRate, WriteRate: writeRate}
 }
 
 func counterDelta(current, previous uint64) uint64 {

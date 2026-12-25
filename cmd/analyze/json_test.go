@@ -6,11 +6,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -55,6 +58,52 @@ func TestPerformScanForJSONIncludesAllEntriesAndLargeFiles(t *testing.T) {
 	}
 	if !foundHuge {
 		t.Fatalf("expected huge.bin in large_files, got %#v", result.LargeFiles)
+	}
+}
+
+func TestJSONLargeFilesKeepWalkResultsWhenSpotlightFindsSparseFiles(t *testing.T) {
+	root := t.TempDir()
+	if isInFoldedDir(root) {
+		t.Skipf("Spotlight ignores folded directory %s", root)
+	}
+	large := filepath.Join(root, "movie.mkv")
+	writeFileWithSize(t, large, 2<<20)
+
+	// Spotlight matches logical length. Two mostly empty images would
+	// outnumber the walk's one large file and replace it in the JSON.
+	var matches []string
+	for _, name := range []string{"first.img", "second.img"} {
+		path := filepath.Join(root, name)
+		writeFileWithSize(t, path, 4096)
+		if err := os.Truncate(path, spotlightMinFileSize+1); err != nil {
+			t.Fatal(err)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Stat(path, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Blocks*512 >= largeFileWarmupMinSize {
+			t.Skip("filesystem does not preserve sparse files")
+		}
+		matches = append(matches, path)
+	}
+	originalRunner := spotlightQueryRunner
+	t.Cleanup(func() { spotlightQueryRunner = originalRunner })
+	queried := false
+	spotlightQueryRunner = func(context.Context, string, string) ([]byte, error) {
+		queried = true
+		return []byte(strings.Join(matches, "\n") + "\n"), nil
+	}
+
+	got, err := performScanForJSONE(root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !queried {
+		t.Fatal("expected a Spotlight query for the incomplete list")
+	}
+	if len(got.LargeFiles) != 1 || got.LargeFiles[0].Path != large {
+		t.Fatalf("large_files = %+v, want only %s", got.LargeFiles, large)
 	}
 }
 
@@ -429,5 +478,22 @@ func TestWriteJSONResultsSinglePathFailureWritesNothing(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Errorf("stdout = %q, want empty for a failed single target", buf.String())
+	}
+}
+
+type closedJSONSink struct{}
+
+func (closedJSONSink) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestWriteJSONResultsPreservesOutputErrors(t *testing.T) {
+	root := t.TempDir()
+	// A failed scan in a multi-target stream produces an error record.
+	// Failure to write that record must not become a generic scan error.
+	for _, targets := range [][]string{{root}, {filepath.Join(root, "missing"), root}} {
+		if err := writeJSONResults(closedJSONSink{}, targets, false); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("targets %v: got %v, want a wrapped write error", targets, err)
+		}
 	}
 }
