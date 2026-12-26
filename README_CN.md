@@ -189,6 +189,8 @@ MOLE_TIMEOUT_HINT_SCAN_SEC=60 MOLE_TIMEOUT_MEDIUM_PROBE_SEC=15 mo clean
 
 `mo clean` 扫描并清理已知可安全删除的缓存、日志、临时文件、开发工具缓存以及已卸载应用的残留，默认会清空 `~/.Trash`，想保留就在 `mo clean --whitelist` 里勾选 Trash，同一个菜单也用来保护想留下的缓存，各卷的废纸篓（如 `/Volumes/*/.Trashes`）不会随之清空。选好的项会写进 `~/.config/mole/whitelist`，想加自定义路径时先打开菜单按回车保存一次，再往文件里每行追加一个路径，文件一旦存在就会替换可选默认规则，内置安全保护仍然生效。
 
+在 `mo clean --dry-run` 的输出中，`⊙ Mail data` 仅显示 `~/Library/Mail` 的大小，不计入 `Potential space`。`Apple Mail cache` 指 `~/Library/Caches/com.apple.mail`。`Mail Downloads` 中符合清理条件的未修改附件副本（默认超过 30 天）会另列为 `Would clean N mail attachments`。
+
 ```text
 $ mo clean
 
@@ -290,6 +292,8 @@ Applied 2 optimizations
 ### 磁盘分析（Analyze）
 
 `mo analyze` 打开终端交互式磁盘分析器，支持方向键与 Vim 快捷键浏览、快速过滤、多选标记、Finder 预览与移入废纸篓。外置磁盘默认不在概览中显示，可运行 `mo analyze /Volumes` 或指定挂载路径单独查看，`mo analyze /private/tmp` 只检查临时目录，不会把它们变成自动清理目标。逐文件扫描时，共享全部数据块的 APFS 克隆只计一次，文件夹快速估算仍可能重复计算共享块。
+
+按 `C` 或 `c` 将高亮行的路径复制到剪贴板。如果当前列表中有可见的已标记行，则按显示顺序复制这些行的路径，每行一条。终端较窄时可能隐藏 `C Copy` 提示。
 
 以 `+` 结尾的大小是部分扫描里实际测到的字节数，`unknown` 表示没法测出大小。因临时超时中断的条目不会覆盖已有完整缓存，后续刷新可自动补全。macOS 不允许终端读取的文件夹会一直标为部分扫描，直到访问权限改变。终端界面只列出最大的 30 项，读不到的条目可能不在这 30 项里，但总量仍会标为部分扫描，JSON 格式输出则包含所有扫描条目。
 

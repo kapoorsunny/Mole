@@ -270,6 +270,7 @@ type Collector struct {
 	processEnrichment processEnrichment
 	hasProcessData    bool
 	readDesktopPower  func() float64
+	readFans          func() (count, rpm int)
 	skipTUIUnused     bool
 	diskTotals        diskTotalCache
 }
@@ -334,6 +335,7 @@ func NewCollector(options ProcessWatchOptions) *Collector {
 		processWatcher: NewProcessWatcher(options),
 
 		readDesktopPower: readSMCDesktopPower,
+		readFans:         readSMCFans,
 	}
 	c.primeNetworkCounters(time.Now())
 	return c
@@ -521,6 +523,7 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 		},
 		func() error {
 			collected.thermalStats = collectThermalWithProfiler(sb, fastProfiler)
+			c.applyFans(&collected.thermalStats)
 			next.thermal = collected.thermalStats
 			return nil
 		},
@@ -569,8 +572,22 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 	}
 	mergeErr := collectConcurrently(tasks...)
 	if hwDone {
-		c.cachedHW = finishHardware(hwStatic, collected.memStats.Total, collected.diskStats)
-		c.lastHWAt = now
+		freshHW := finishHardware(hwStatic, collected.memStats.Total, collected.diskStats)
+		memOK := collected.memStats.Total > 0
+		_, diskOK := rootDisk(collected.diskStats)
+		if runtime.GOOS != "darwin" {
+			diskOK = true
+		}
+		if !memOK && c.hasStatic && c.cachedHW.TotalRAM != "" && c.cachedHW.TotalRAM != "0 B" {
+			freshHW.TotalRAM = c.cachedHW.TotalRAM
+		}
+		if !diskOK && c.hasStatic && c.cachedHW.DiskSize != "" && c.cachedHW.DiskSize != "Unknown" {
+			freshHW.DiskSize = c.cachedHW.DiskSize
+		}
+		c.cachedHW = freshHW
+		if memOK && diskOK {
+			c.lastHWAt = now
+		}
 		c.hasStatic = true
 	}
 
@@ -745,6 +762,17 @@ func (c *Collector) applyEnrichment(snapshot *MetricsSnapshot, preserveLiveProce
 	}
 	if !preserveLiveProcesses && c.hasProcessData {
 		c.processEnrichment.apply(snapshot)
+	}
+}
+
+// applyFans prefers the SMC over system_profiler, which reports no fan on Apple
+// Silicon. With no SMC fan data the profiler's value stays.
+func (c *Collector) applyFans(thermal *ThermalStatus) {
+	if c.readFans == nil {
+		return
+	}
+	if count, rpm := c.readFans(); count > 0 {
+		thermal.FanCount, thermal.FanSpeed = count, rpm
 	}
 }
 

@@ -189,6 +189,8 @@ MOLE_TIMEOUT_HINT_SCAN_SEC=60 MOLE_TIMEOUT_MEDIUM_PROBE_SEC=15 mo clean
 
 `mo clean` 掃描並清理已知可安全刪除的快取、日誌、暫存檔案、開發者工具快取以及已移除應用程式的殘留檔案，預設會清空 `~/.Trash`，想保留就在 `mo clean --whitelist` 裡勾選 Trash，同一個選單也用來保護想留下的快取，各卷的垃圾桶（如 `/Volumes/*/.Trashes`）不會隨之清空。選好的項目會寫進 `~/.config/mole/whitelist`，想加自訂路徑時先打開選單按 Enter 儲存一次，再往檔案裡每行追加一個路徑，檔案一旦存在就會取代可選的預設規則，內建安全保護仍然生效。
 
+在 `mo clean --dry-run` 的輸出中，`⊙ Mail data` 只顯示 `~/Library/Mail` 的大小供參考，不計入 `Potential space`。`Apple Mail cache` 指的是 `~/Library/Caches/com.apple.mail`。`Mail Downloads` 中符合清理條件且未被修改的附件副本（預設超過 30 天）會另外顯示為 `Would clean N mail attachments`。
+
 ```text
 $ mo clean
 
@@ -290,6 +292,8 @@ Applied 2 optimizations
 ### 磁碟分析（Analyze）
 
 `mo analyze` 開啟終端機互動式磁碟分析器，支援方向鍵與 Vim 快捷鍵瀏覽、快速過濾、多選標記、Finder 預覽與放入垃圾桶。外接磁碟預設不在概覽中顯示，可執行 `mo analyze /Volumes` 或指定掛載路徑單獨檢視，`mo analyze /private/tmp` 只檢查暫存目錄，不會把它們變成自動清理目標。逐一掃描檔案時，共用全部資料區塊的 APFS 複製檔案只計一次，資料夾快速估算仍可能重複計算共用區塊。
+
+按 `C` 或 `c` 將醒目提示列的路徑複製到剪貼簿。如果目前清單中有可見的已標記列，則按顯示順序複製這些列的路徑，每行一條。終端機較窄時可能會隱藏 `C Copy` 提示。
 
 以 `+` 結尾的大小是部分掃描裡實際測到的位元組數，`unknown` 表示無法測出大小。因臨時逾時中斷的項目不會覆蓋已有完整快取，後續重新整理可自動補全。macOS 不允許終端機讀取的資料夾會一直標為部分掃描，直到存取權限改變。終端機介面只列出最大的 30 個項目，讀不到的項目可能不在這 30 項裡，但總量仍會標為部分掃描，JSON 格式輸出則包含所有掃描項目。
 

@@ -189,6 +189,8 @@ Os exemplos abaixo são resumidos. Os itens disponíveis, os tamanhos e os motiv
 
 `mo clean` revisa caches, logs, arquivos temporários, artefatos de desenvolvimento e resíduos de apps que não estão mais instalados, todos conhecidos como seguros. Por padrão, esvazia o `~/.Trash`; para mantê-lo, selecione Trash em `mo clean --whitelist`, o mesmo menu que protege os caches que você quer manter. O Lixo de volumes, como `/Volumes/*/.Trashes`, não é esvaziado junto. As seleções ficam salvas em `~/.config/mole/whitelist`. Antes de adicionar caminhos próprios, abra o menu e pressione Enter para salvar as seleções, depois acrescente um caminho por linha. Um arquivo existente substitui os padrões opcionais; as proteções de segurança embutidas continuam valendo.
 
+Em `mo clean --dry-run`, `⊙ Mail data` mostra o tamanho de `~/Library/Mail` apenas para consulta, sem somá-lo a `Potential space`. `Apple Mail cache` corresponde a `~/Library/Caches/com.apple.mail`. As cópias não modificadas em `Mail Downloads` que atendem aos critérios de limpeza (por padrão, com mais de 30 dias) aparecem separadamente como `Would clean N mail attachments`.
+
 ```text
 $ mo clean
 
@@ -290,6 +292,8 @@ Applied 2 optimizations
 ### Análise de disco (Analyze)
 
 `mo analyze` abre um explorador de disco no terminal. Ele aceita setas e navegação estilo Vim, filtros, seleção múltipla, pré-visualização no Finder e envio confirmado para o Lixo. Discos externos ficam fora da visão geral padrão; inspecione-os com `mo analyze /Volumes` ou com um ponto de montagem específico. Use `mo analyze /private/tmp` para revisar arquivos temporários do usuário sem transformá-los em alvos de limpeza automática. Buscas arquivo por arquivo contam uma única vez os clones APFS que compartilham todos os blocos; estimativas rápidas de pastas ainda podem contar blocos compartilhados mais de uma vez.
+
+Pressione `C` ou `c` para copiar o caminho da linha destacada para a área de transferência. Se houver linhas visíveis marcadas, o atalho copia os caminhos na ordem exibida, um por linha. Terminais estreitos podem ocultar a dica `C Copy`.
 
 Um tamanho terminado em `+` contém os bytes medidos em uma busca parcial; `unknown` significa que o tamanho não pôde ser medido. Resultados interrompidos por falhas temporárias, como timeouts, não substituem medições completas em cache, e uma atualização posterior pode recuperar os dados que faltam. Pastas que o macOS não deixa o terminal ler continuam parciais até o acesso mudar. A lista no terminal mantém as 30 maiores entradas, então uma entrada ilegível pode ficar fora dela; o total ainda indica uma busca parcial. A saída JSON de uma pasta inclui todas as entradas analisadas.
 

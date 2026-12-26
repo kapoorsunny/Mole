@@ -1487,3 +1487,54 @@ func TestCollectTrashSizeSkipsBackoffWhenTrashChangesDuringScan(t *testing.T) {
 		t.Fatalf("after mid-scan mutation = (%d, %t), scans=%d; want (768, false), scans=2", gotSize, gotApprox, scans)
 	}
 }
+
+func TestExtractPlistUintRequiresAnchoredInteger(t *testing.T) {
+	raw := `<plist><dict>
+		<key>APFSContainerFree</key><string>N/A</string>
+		<key>Available</key><false/>
+		<key>BlockSize</key><integer>4096</integer>
+	</dict></plist>`
+	if got, err := extractPlistUint(raw, "APFSContainerFree", "Available"); err == nil {
+		t.Fatalf("extractPlistUint returned (%d, nil), want error when target keys are non-integer", got)
+	}
+
+	fallback := `<plist><dict>
+		<key>APFSContainerFree</key><string>N/A</string>
+		<key>BlockSize</key><integer>4096</integer>
+		<key>Available</key><integer>1234</integer>
+	</dict></plist>`
+	got, err := extractPlistUint(fallback, "APFSContainerFree", "Available")
+	if err != nil || got != 1234 {
+		t.Fatalf("extractPlistUint fallback = (%d, %v), want (1234, nil)", got, err)
+	}
+
+	malformed := `<plist><dict><key>APFSContainerFree</key><integer>oops</integer></dict></plist>`
+	if got, err := extractPlistUint(malformed, "APFSContainerFree"); err == nil {
+		t.Fatalf("extractPlistUint malformed = (%d, nil), want parse error", got)
+	}
+}
+
+func TestDiskIORatesFloorsSubsecondInterval(t *testing.T) {
+	c := NewCollector(ProcessWatchOptions{})
+	base := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	c.diskIORates(base, map[string]disk.IOCountersStat{
+		"disk0": {ReadBytes: 0, WriteBytes: 0},
+	})
+
+	const oneMiB = 1 << 20
+	// 1ms gap must clamp to minNetworkSampleInterval (100ms), capping rate at 10 MiB/s.
+	got := c.diskIORates(base.Add(time.Millisecond), map[string]disk.IOCountersStat{
+		"disk0": {ReadBytes: oneMiB, WriteBytes: 2 * oneMiB},
+	})
+	if got.ReadRate != 10 || got.WriteRate != 20 {
+		t.Fatalf("subsecond rates = (read=%.2f, write=%.2f), want (10.00, 20.00) MiB/s", got.ReadRate, got.WriteRate)
+	}
+
+	// Non-positive elapsed time falls back to 1s.
+	fallback := c.diskIORates(base, map[string]disk.IOCountersStat{
+		"disk0": {ReadBytes: 3 * oneMiB, WriteBytes: 2 * oneMiB},
+	})
+	if fallback.ReadRate != 2 || fallback.WriteRate != 0 {
+		t.Fatalf("non-positive elapsed rates = (read=%.2f, write=%.2f), want (2.00, 0.00) MiB/s", fallback.ReadRate, fallback.WriteRate)
+	}
+}

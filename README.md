@@ -189,6 +189,8 @@ The examples below are shortened. Available items, sizes, and skip reasons depen
 
 `mo clean` reviews known-safe caches, logs, temporary files, developer artifacts, and leftovers from apps that are no longer installed. It empties `~/.Trash` by default; to keep it, select Trash in `mo clean --whitelist`, the same menu that protects caches you want to keep. Volume Trashes such as `/Volumes/*/.Trashes` are not emptied with it. Selections persist in `~/.config/mole/whitelist`. Before adding custom paths, open the menu and press Enter to save the selections, then append one path per line. An existing file replaces the optional defaults; built-in safety protections still apply.
 
+In `mo clean --dry-run`, `⊙ Mail data` shows the size of `~/Library/Mail` for review only and adds nothing to `Potential space`. `Apple Mail cache` is `~/Library/Caches/com.apple.mail`. Eligible untouched copies in `Mail Downloads` (over 30 days old by default) appear separately as `Would clean N mail attachments`.
+
 ```text
 $ mo clean
 
@@ -290,6 +292,8 @@ Applied 2 optimizations
 ### Analyze
 
 `mo analyze` opens a terminal disk explorer. It supports arrow keys and Vim navigation, filtering, multi-selection, Finder preview, and confirmed moves to Trash. External drives are skipped from the default overview; inspect them with `mo analyze /Volumes` or a specific mount path. Use `mo analyze /private/tmp` to review user-owned temporary files without turning them into automatic cleanup targets. File-by-file scans count APFS clones that share all blocks once; fast folder estimates can still count shared blocks more than once.
+
+Press `C` or `c` to copy the highlighted row’s path to the clipboard. If any visible rows are marked, the shortcut copies their paths in display order, one per line. Narrow terminals may hide the `C Copy` hint.
 
 A size ending in `+` contains measured bytes from a partial scan; `unknown` means the size could not be measured. Results cut short by temporary failures such as timeouts do not replace complete cached measurements, and a later refresh can recover the missing data. Folders macOS will not let the terminal read stay partial until access changes. The terminal list keeps the 30 largest entries, so an unreadable entry may fall outside that list; the total still indicates a partial scan. Directory JSON output includes all scanned entries.
 

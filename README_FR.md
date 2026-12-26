@@ -189,6 +189,8 @@ Les exemples suivants sont abrégés. Les éléments détectés, les tailles et 
 
 `mo clean` analyse les caches sûrs, les journaux, les fichiers temporaires, les dossiers de développement et les résidus d'applications désinstallées. Il vide `~/.Trash` par défaut ; pour le conserver, sélectionnez Trash dans `mo clean --whitelist`, le même menu qui préserve les caches à garder. Les corbeilles de volume telles que `/Volumes/*/.Trashes` ne sont pas vidées par cette opération. La sélection est enregistrée dans `~/.config/mole/whitelist`. Avant d'ajouter des chemins personnalisés, ouvrez le menu et appuyez sur Entrée pour enregistrer la sélection, puis ajoutez un chemin par ligne. Un fichier existant remplace les règles par défaut optionnelles ; les protections de sécurité intégrées s'appliquent toujours.
 
+Dans `mo clean --dry-run`, `⊙ Mail data` indique la taille de `~/Library/Mail` à titre informatif, sans l'inclure dans `Potential space`. `Apple Mail cache` correspond à `~/Library/Caches/com.apple.mail`. Les copies non modifiées de `Mail Downloads` qui peuvent être supprimées (plus de 30 jours par défaut) figurent séparément sous la mention `Would clean N mail attachments`.
+
 ```text
 $ mo clean
 
@@ -290,6 +292,8 @@ Applied 2 optimizations
 ### Analyse de l'espace (Analyze)
 
 `mo analyze` ouvre un explorateur de disque interactif dans le terminal. Il prend en charge les touches fléchées et les raccourcis Vim, le filtrage rapide, la sélection multiple, la prévisualisation dans le Finder et le déplacement confirmé vers la Corbeille. Les disques externes sont ignorés par défaut dans la vue générale ; examinez-les avec `mo analyze /Volumes` ou un point de montage précis. Utilisez `mo analyze /private/tmp` pour vérifier les dossiers temporaires sans déclencher de nettoyage automatique. L’analyse fichier par fichier compte une seule fois les clones APFS qui partagent tous leurs blocs ; les estimations rapides des dossiers peuvent encore compter plusieurs fois les blocs partagés.
+
+Appuyez sur `C` ou `c` pour copier le chemin de la ligne sélectionnée dans le presse-papiers. Si des lignes visibles sont marquées, le raccourci copie leurs chemins dans l'ordre d'affichage, un par ligne. Les terminaux étroits peuvent masquer l'indication `C Copy`.
 
 Une taille terminée par `+` signale une analyse partielle ; `unknown` indique que le volume n'a pas pu être mesuré. Les résultats interrompus par un délai d'attente n'écrasent pas les mesures complètes en cache ; une analyse ultérieure comblera les données manquantes. Les dossiers que macOS ne laisse pas lire au terminal restent marqués comme partiels tant que les droits d'accès ne changent pas. La liste du terminal ne garde que les 30 plus gros éléments, si bien qu'un élément illisible peut ne pas y figurer ; le total signale tout de même une analyse partielle. La sortie JSON d'un dossier inclut tous les éléments analysés.
 

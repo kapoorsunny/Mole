@@ -625,7 +625,7 @@ func extractPlistUint(plist string, keys ...string) (uint64, error) {
 			continue
 		}
 
-		_, rest, found = strings.Cut(rest, "<integer>")
+		rest, found = strings.CutPrefix(strings.TrimSpace(rest), "<integer>")
 		if !found {
 			continue
 		}
@@ -713,6 +713,8 @@ func (c *Collector) diskIORates(now time.Time, counters map[string]disk.IOCounte
 	elapsed := now.Sub(last).Seconds()
 	if elapsed <= 0 {
 		elapsed = 1
+	} else {
+		elapsed = max(elapsed, minNetworkSampleInterval.Seconds())
 	}
 	return DiskIOStatus{
 		ReadRate:  float64(readBytes) / 1024 / 1024 / elapsed,

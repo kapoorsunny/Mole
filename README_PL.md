@@ -189,6 +189,8 @@ Poniższe przykłady są skrócone. Dostępne elementy, rozmiary i powody pomini
 
 `mo clean` przegląda znane jako bezpieczne pamięci podręczne, logi, pliki tymczasowe, artefakty narzędzi deweloperskich i pozostałości po aplikacjach, które nie są już zainstalowane. Domyślnie opróżnia `~/.Trash`; aby go zachować, zaznacz Trash w `mo clean --whitelist`, czyli w tym samym menu, które chroni pamięci podręczne, które chcesz zatrzymać. Kosze woluminów, takie jak `/Volumes/*/.Trashes`, nie są przy tym opróżniane. Wybór zapisuje się w `~/.config/mole/whitelist`. Zanim dodasz własne ścieżki, otwórz menu i naciśnij Enter, aby zapisać wybór, a potem dopisz po jednej ścieżce w wierszu. Istniejący plik zastępuje opcjonalne ustawienia domyślne; wbudowane zabezpieczenia nadal obowiązują.
 
+W wyniku `mo clean --dry-run` pozycja `⊙ Mail data` pokazuje rozmiar `~/Library/Mail` wyłącznie informacyjnie i nie wlicza go do `Potential space`. `Apple Mail cache` oznacza `~/Library/Caches/com.apple.mail`. Niezmienione kopie w `Mail Downloads`, które kwalifikują się do usunięcia (domyślnie starsze niż 30 dni), są wykazywane osobno jako `Would clean N mail attachments`.
+
 ```text
 $ mo clean
 
@@ -290,6 +292,8 @@ Applied 2 optimizations
 ### Analiza
 
 `mo analyze` otwiera eksplorator dysku w terminalu. Obsługuje nawigację strzałkami i klawiszami Vima, filtrowanie, zaznaczanie wielu elementów, podgląd w Finderze i potwierdzone przenoszenie do Kosza. Dyski zewnętrzne są pomijane w domyślnym przeglądzie; sprawdzisz je przez `mo analyze /Volumes` lub konkretną ścieżkę montowania. Użyj `mo analyze /private/tmp`, aby przejrzeć pliki tymczasowe użytkownika bez czynienia z nich celów automatycznego czyszczenia. Skanowanie plik po pliku liczy jednokrotnie klony APFS, które współdzielą wszystkie bloki; szybkie szacunki folderów mogą nadal liczyć współdzielone bloki więcej niż raz.
+
+Naciśnij `C` lub `c`, aby skopiować ścieżkę podświetlonego wiersza do schowka. Jeśli widoczne wiersze są zaznaczone, skrót kopiuje ich ścieżki w kolejności wyświetlania, po jednej w wierszu. Wąskie terminale mogą ukrywać podpowiedź `C Copy`.
 
 Rozmiar zakończony `+` zawiera bajty zmierzone podczas częściowego skanowania; `unknown` oznacza, że rozmiaru nie udało się zmierzyć. Wyniki przerwane przez chwilowe błędy, takie jak przekroczenie limitu czasu, nie zastępują kompletnych pomiarów z pamięci podręcznej, a późniejsze odświeżenie może uzupełnić brakujące dane. Foldery, których macOS nie pozwala terminalowi odczytać, pozostają częściowe, dopóki dostęp się nie zmieni. Lista w terminalu zawiera 30 największych pozycji, więc nieczytelna pozycja może znaleźć się poza nią; suma nadal wskazuje częściowe skanowanie. Wyjście JSON katalogu obejmuje wszystkie przeskanowane pozycje.
 

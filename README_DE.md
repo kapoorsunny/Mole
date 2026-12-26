@@ -189,6 +189,8 @@ Die folgenden Beispiele sind gekürzt. Die genauen Einträge, Größen und Grün
 
 `mo clean` scannt sichere Caches, Protokolle, temporäre Dateien, Entwickler-Artefakte und Reste entfernter Apps. Es leert standardmäßig `~/.Trash`; um ihn zu behalten, wähle Trash in `mo clean --whitelist`, demselben Menü, mit dem du Caches schützt. Volume-Trashes wie `/Volumes/*/.Trashes` werden dabei nicht geleert. Die Auswahl wird in `~/.config/mole/whitelist` gespeichert. Bevor du eigene Pfade hinzufügst, öffne das Menü und drücke Enter, um die Auswahl zu speichern, und ergänze dann einen Pfad pro Zeile. Eine vorhandene Datei ersetzt die optionalen Standardregeln; der integrierte Sicherheitsschutz gilt weiterhin.
 
+In `mo clean --dry-run` zeigt `⊙ Mail data` die Größe von `~/Library/Mail` nur zur Information an und zählt nicht zu `Potential space`. `Apple Mail cache` bezeichnet `~/Library/Caches/com.apple.mail`. Unveränderte Kopien in `Mail Downloads`, die zur Bereinigung infrage kommen (standardmäßig älter als 30 Tage), erscheinen separat als `Would clean N mail attachments`.
+
 ```text
 $ mo clean
 
@@ -290,6 +292,8 @@ Applied 2 optimizations
 ### Speicheranalyse (Analyze)
 
 `mo analyze` öffnet einen interaktiven Festplatten-Explorer im Terminal. Unterstützt Pfeiltasten und Vim-Steuerung, Filterung, Mehrfachauswahl, Finder-Vorschau und sicheres Verschieben in den Papierkorb. Externe Laufwerke werden in der Standardübersicht ausgespart; prüfe sie mit `mo analyze /Volumes` oder einem bestimmten Mount-Pfad. Verwende `mo analyze /private/tmp`, um temporäre Benutzerdateien zu prüfen, ohne sie automatisch zu löschen. Bei der dateiweisen Prüfung werden APFS-Klone mit vollständig geteilten Blöcken einmal gezählt; schnelle Ordnerschätzungen können gemeinsame Blöcke weiterhin mehrfach zählen.
+
+Drücke `C` oder `c`, um den Pfad der hervorgehobenen Zeile in die Zwischenablage zu kopieren. Sind sichtbare Zeilen markiert, kopiert das Kürzel deren Pfade in Anzeigereihenfolge, einen pro Zeile. In schmalen Terminals wird der Hinweis `C Copy` möglicherweise ausgeblendet.
 
 Ein `+` am Ende einer Größenangabe zeigt einen Teilscan an; `unknown` bedeutet, dass die Größe nicht berechnet werden konnte. Durch Timeouts unterbrochene Ergebnisse überschreiben keinen vollständigen Cache; spätere Scans ergänzen fehlende Daten. Ordner, die macOS das Terminal nicht lesen lässt, bleiben als Teilscan markiert, bis sich die Zugriffsrechte ändern. Die Terminal-Liste zeigt nur die 30 größten Einträge, daher kann ein nicht lesbarer Eintrag außerhalb der Liste liegen; die Summe zeigt trotzdem einen Teilscan an. Die JSON-Ausgabe für Verzeichnisse enthält alle gescannten Einträge.
 
