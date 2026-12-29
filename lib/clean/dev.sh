@@ -604,8 +604,11 @@ clean_micromamba_caches() {
 }
 
 gradle_daemon_running() {
+    # A --no-daemon build can also run inside the CLI or wrapper JVM.
     mole_pgrep_any \
         -f "org.gradle.launcher.daemon" \
+        -f 'org[.]gradle[.](launcher[.]GradleMain|wrapper[.]GradleWrapperMain)([[:space:]]|$)' \
+        -f '/(gradle-gradle-cli-main-[^/[:space:]]+|gradle-wrapper)[.]jar([[:space:]]|$)' \
         -f "GradleDaemon"
 }
 
@@ -2523,6 +2526,18 @@ _coresimulator_activity_state() {
     _probe_simulator_activity _coresimulator_cache_process_running
 }
 
+# Why the probe above answered unknown. Without a usable simctl it cannot ask
+# for booted devices, so the skip repeats on every run until Xcode changes:
+# name that cause, and "process state unknown" only for a probe that failed.
+# -runFirstLaunch is what the xcodebuild man page gives for a pending setup.
+_simulator_unknown_reason() {
+    case "$_MOLE_SIMCTL_RESOLUTION_STATUS" in
+        first-launch-pending) printf 'Xcode setup unfinished, run xcodebuild -runFirstLaunch\n' ;;
+        clt-only) printf 'no Xcode app found\n' ;;
+        *) printf 'process state unknown\n' ;;
+    esac
+}
+
 _xcode_xctest_devices_process_running() {
     local match_mode match_pattern match_label probe_status=0
 
@@ -2683,7 +2698,7 @@ clean_xcode_xctest_devices() {
     _xctest_devices_activity_state || process_state=$?
     if [[ $process_state -ne 1 ]]; then
         if [[ $process_state -eq 2 ]]; then
-            echo -e "  ${GRAY}${ICON_WARNING}${NC} Xcode XCTestDevices · skipped (process state unknown)"
+            echo -e "  ${GRAY}${ICON_WARNING}${NC} Xcode XCTestDevices · skipped ($(_simulator_unknown_reason))"
             note_activity
         else
             mole_defer_cleanup_family "Xcode"
@@ -2737,7 +2752,7 @@ clean_xcode_system_coresimulator_caches() {
     _coresimulator_activity_state || process_state=$?
     if [[ $process_state -ne 1 ]]; then
         if [[ $process_state -eq 2 ]]; then
-            echo -e "  ${GRAY}${ICON_WARNING}${NC} Xcode Simulator system cache · skipped (process state unknown)"
+            echo -e "  ${GRAY}${ICON_WARNING}${NC} Xcode Simulator system cache · skipped ($(_simulator_unknown_reason))"
             note_activity
         else
             mole_defer_cleanup_family "Simulator"
@@ -3258,6 +3273,7 @@ _simctl_accept_developer_dir() {
     if [[ $first_launch_rc -ne 0 ]]; then
         _MOLE_SIMCTL_RESOLUTION_STATUS="first-launch-pending"
         mole_rc_signal "$first_launch_rc" && return "$first_launch_rc"
+        mole_rc_timeout "$first_launch_rc" && _MOLE_SIMCTL_RESOLUTION_STATUS="first-launch-unknown"
         debug_log "Xcode first-launch setup is unfinished; leaving simctl alone: $developer_dir"
         return 1
     fi
@@ -3560,7 +3576,7 @@ clean_dev_mobile() {
             note_activity
         elif [[ "$_MOLE_SIMCTL_RESOLUTION_STATUS" == "clt-only" ]]; then
             debug_log "Skipping unavailable simulator cleanup without a full Xcode installation"
-        elif [[ "$_MOLE_SIMCTL_RESOLUTION_STATUS" == "first-launch-pending" ]]; then
+        elif [[ "$_MOLE_SIMCTL_RESOLUTION_STATUS" == first-launch-* ]]; then
             debug_log "Skipping simulator cleanup until Xcode finishes its first-launch setup"
         elif [[ "$_MOLE_SIMCTL_RESOLUTION_STATUS" == "ready" ]]; then
             debug_log "Checking for unavailable Xcode simulators"
@@ -3827,6 +3843,37 @@ clean_dev_mobile() {
     safe_clean ~/.expo/template-cache/* "Expo template cache"
     safe_clean ~/.expo/versions-cache/* "Expo versions cache"
 }
+# Gradle rebuilds this API jar locally, even offline. Its mtime alone says
+# nothing about use: Gradle checks fileHashes.lock for version inactivity.
+_gradle_api_jar_is_stale() {
+    local jar="$1" caches="$HOME/.gradle/caches" version root entry now metadata
+    version=${jar#"$caches/"}
+    version=${version%%/*}
+    [[ "$version" =~ ^[0-9]+[.][0-9]+([.][0-9]+)?$ ]] || return 1
+    root="$caches/$version"
+    [[ "$jar" == "$root/generated-gradle-jars/gradle-api-$version.jar" ]] || return 1
+    for entry in "$HOME/.gradle" "$caches" "$root" "$root/fileHashes" "$root/generated-gradle-jars"; do
+        [[ ! -L "$entry" && -d "$entry" && -O "$entry" ]] || return 1
+    done
+    now=$(get_epoch_seconds)
+    [[ "$now" =~ ^[1-9][0-9]*$ ]] || return 1
+    for entry in "$root/fileHashes/fileHashes.lock" "$root/generated-gradle-jars/generated-gradle-jars.lock" "$jar"; do
+        [[ ! -L "$entry" && -f "$entry" && -O "$entry" ]] || return 1
+        metadata=$("$STAT_BSD" -f '%l:%m' "$entry" 2> /dev/null) || return 1
+        [[ "$metadata" =~ ^1:[1-9][0-9]*$ && ${metadata#*:} -lt $((now - 30 * 86400)) ]] || return 1
+    done
+}
+
+_gradle_build_cache_state() {
+    local item="${_MOLE_DEV_GUARDED_PATH:-}" state=0
+    gradle_daemon_running || state=$?
+    [[ $state -eq 1 ]] || return "$state"
+    if [[ "$item" == "$HOME/.gradle/caches/"[0-9]* ]]; then
+        _gradle_api_jar_is_stale "$item" || return 2
+    fi
+    return 1
+}
+
 # JVM ecosystem caches.
 # Gradle: Respects whitelist, cleaned when not protected via: mo clean --whitelist
 clean_dev_jvm() {
@@ -3862,8 +3909,13 @@ clean_dev_jvm() {
             fi
         done
         if [[ -d "$root/caches" && ! -L "$root/caches" ]]; then
-            find "$root/caches" -mindepth 1 -maxdepth 1 -type d -name "build-cache-*" -print0 > "$scratch/roots"
+            find "$root/caches" -mindepth 1 -maxdepth 1 -type d \( -name "build-cache-*" -o -name "[0-9]*" \) -print0 > "$scratch/roots"
             while IFS= read -r -d "" cache; do
+                version=${cache##*/}
+                if [[ "$version" == [0-9]* ]]; then
+                    printf "%s\0" "$cache/generated-gradle-jars/gradle-api-$version.jar"
+                    continue
+                fi
                 find "$cache" -mindepth 1 -maxdepth 1 ! -name ".*" -print0
             done < "$scratch/roots"
         fi
@@ -3899,6 +3951,9 @@ clean_dev_jvm() {
         if declare -f is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$target" 2> /dev/null; then
             continue
         fi
+        if [[ "$target" == "$gradle_root/caches/"[0-9]* ]]; then
+            _gradle_api_jar_is_stale "$target" || continue
+        fi
         mole_cleanup_targets_exist "$target" || continue
         case "$target" in
             "$gradle_root/caches/"*) build_targets+=("$target") ;;
@@ -3923,7 +3978,7 @@ clean_dev_jvm() {
             if [[ ${#build_targets[@]} -gt 0 ]]; then
                 debug_log "Starting Gradle build cache cleanup"
                 _dev_safe_clean_process_guarded \
-                    gradle_daemon_running \
+                    _gradle_build_cache_state \
                     "Gradle" \
                     "Gradle build cache" \
                     "${build_targets[@]}" \
