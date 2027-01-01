@@ -646,7 +646,7 @@ EOF
 		HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
-find_app_files "com.huawei.deveco" "DevEco-Studio"
+find_app_files "com.huawei.devecostudio.ds" "DevEco-Studio"
 EOF
 	)"
 
@@ -741,6 +741,30 @@ EOF
 		|| { echo "missed legitimate Group Container match"; exit 1; }
 	[[ "$result" == *"LaunchAgents/com.example.real.plist"* ]] \
 		|| { echo "missed legitimate LaunchAgent match"; exit 1; }
+}
+
+@test "find_app_files skips unrelated directory names before checking container ownership" {
+	run /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+uuid=abcdefab-1234-1234-1234-123456789ABC
+mkdir -p "$HOME/Library/Group Containers"/{group.com.example.Gizmo,com.other.App} \
+    "$HOME/Library/Application Scripts"/{TEAM.com.example.Gizmo.helper,com.other.App} \
+    "$HOME/Library/Application Support/FileProvider"/{com.example.Gizmo.provider,com.other.App} \
+    "$HOME/Library/Containers"/{com.example.Gizmo,"$uuid","${uuid%?}"}
+
+# Record the inputs to both matchers without relying on wall-clock timing.
+mole_name_has_bundle_id_boundary() { echo "name ${1#"$HOME/Library/"}" >> "$HOME/probes"; return 1; }
+mole_uninstall_uuid_container_owned() { echo "uuid ${1#"$HOME/Library/"}" >> "$HOME/probes"; return 1; }
+find_app_files com.example.Gizmo Gizmo > /dev/null
+LC_ALL=C sort "$HOME/probes"
+SH
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[ "$output" = "name Application Scripts/TEAM.com.example.Gizmo.helper
+name Application Support/FileProvider/com.example.Gizmo.provider
+name Containers/com.example.Gizmo
+name Group Containers/group.com.example.Gizmo
+uuid Containers/abcdefab-1234-1234-1234-123456789ABC" ] || { echo "$output"; return 1; }
 }
 
 @test "find_app_files keeps bundle-id-derived paths on dot boundaries" {
@@ -2259,6 +2283,27 @@ EOF
     [[ "$output" == *"$HOME/Library/Caches/Acme/Acme Writer"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"$HOME/Library/Caches/Writer/Studio"* ]] || { echo "$output"; return 1; }
     [[ "$output" != *"/Acme/Studio"* ]] || { echo "$output"; return 1; }
+}
+
+@test "a child folder with a newline in its name never lists the vendor folder" {
+    mkdir -p "$HOME/Library/Caches/Acme/Acme Writer" \
+        "$HOME/Library/Caches/Acme/Studio" \
+        "$HOME/Library/Caches/Acme/"$'\n' \
+        "$HOME/Library/Logs/Acme/"$'Acme Writer\n'
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+# A name that fails to lowercase must not match the empty product variant.
+_mole_uninstall_lower() {
+    [[ "$1" == Studio ]] || printf '%s' "$1" | /usr/bin/tr '[:upper:]' '[:lower:]'
+}
+find_vendor_nested_app_paths "com.acme.writer.studio" "Acme Writer" \
+    "$HOME/Library/Caches" "$HOME/Library/Logs"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == "$HOME/Library/Caches/Acme/Acme Writer" ]] || { echo "$output"; return 1; }
 }
 
 @test "should_protect_path protects Siri caches and expanded password managers" {
