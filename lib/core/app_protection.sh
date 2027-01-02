@@ -170,6 +170,9 @@ official_uninstaller_vendor() {
     local app_path="${3:-}"
     local normalized_bundle normalized_name normalized_path
     normalized_bundle=$(printf '%s' "$bundle_id" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    # The vendor's Mac uninstaller does not cover its iPhone or iPad app, which
+    # cannot install the daemons and extensions these id rules are about.
+    mole_ios_wrapper_info_plist "$app_path" > /dev/null && normalized_bundle=""
     normalized_name=$(printf '%s' "$display_name" | LC_ALL=C tr '[:upper:]' '[:lower:]')
     normalized_path=$(basename "${app_path:-}")
     normalized_path="${normalized_path%.[aA][pP][pP]}"
@@ -802,7 +805,9 @@ should_protect_path() {
             */library/caches/com.apple.homekit | */library/caches/com.apple.homekit/* | \
             */library/caches/com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache | */library/caches/com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache/* | \
             */library/caches/com.apple.siriactionsd.shortcutssandboxcache | */library/caches/com.apple.siriactionsd.shortcutssandboxcache/* | \
-            */library/caches/com.apple.siri.*)
+            */library/caches/com.apple.siri.* | \
+            */library/caches/com.apple.swiftui.drag-* | \
+            */library/group\ containers/*/caches/com.apple.swiftui.drag-*)
             return 0
             ;;
         # Google ID store and Clearcut queue. Deleting them while Gemini runs
@@ -1840,6 +1845,21 @@ mole_is_playcover_app() {
     [[ -d "$app_path" && ! -L "$app_path" ]] || return 1
     [[ -f "$app_path/Info.plist" && ! -L "$app_path/Info.plist" ]] || return 1
     [[ ! -e "$app_path/Contents" && ! -L "$app_path/Contents" ]]
+}
+
+# Print the Info.plist of an iPhone or iPad app from the App Store. The bundle
+# has no Contents/; the real app sits at Wrapper/<name>.app (#1339). Two wrapped
+# apps would leave the identity ambiguous, so that shape stays unknown.
+mole_ios_wrapper_info_plist() {
+    local app_path="$1" wrapped="" found=""
+    [[ -n "$app_path" && ! -e "$app_path/Contents" && ! -L "$app_path/Contents" ]] || return 1
+    for wrapped in "$app_path"/Wrapper/*.[aA][pP][pP]/Info.plist; do
+        [[ -f "$wrapped" ]] || continue
+        [[ -z "$found" ]] || return 1
+        found="$wrapped"
+    done
+    [[ -n "$found" ]] || return 1
+    printf '%s\n' "$found"
 }
 
 # Prints the installed bundle a PlayCover launcher alias points at. Only a real
@@ -3239,6 +3259,52 @@ _mole_uninstall_declared_helper_files() {
     return 0
 }
 
+# Print the system launch jobs that name the app as their owner.
+#
+# A job can state its app in AssociatedBundleIdentifiers under a label that
+# shares nothing with the bundle id or the app name (Zoom, us.zoom.xos, installs
+# us.zoom.updater.plist), so label matching misses it. A job that also names
+# another app is not this app's alone and is left out.
+# Exact ids only, and the caller keeps system files review-only.
+# Usage: _mole_uninstall_associated_launch_jobs <bundle_id> [library_root]
+_mole_uninstall_associated_launch_jobs() {
+    local bundle_id="${1:-}" library_root="${2:-/Library}"
+    mole_is_reverse_dns_bundle_id "$bundle_id" || return 0
+
+    local plist
+    local -a plists=()
+    for plist in "$library_root/LaunchAgents"/*.plist "$library_root/LaunchDaemons"/*.plist; do
+        [[ -f "$plist" && "${plist##*/}" != [Cc][Oo][Mm].[Aa][Pp][Pp][Ll][Ee].* ]] && plists+=("$plist")
+    done
+    [[ ${#plists[@]} -gt 0 ]] || return 0
+
+    # One grep finds the few jobs that mention the id, so plutil runs only on
+    # those. Both plist formats store an ASCII id as plain bytes.
+    local mentions="" owners="" line owner owned
+    mentions=$(LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+        /usr/bin/grep -liF -- "$bundle_id" "${plists[@]}" 2> /dev/null) || true
+    mole_ascii_lowercase bundle_id "$bundle_id"
+    while IFS= read -r plist; do
+        [[ -f "$plist" ]] || continue
+        owners=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+            /usr/bin/plutil -extract AssociatedBundleIdentifiers xml1 -o - "$plist" 2> /dev/null) || continue
+        owned=false
+        # The value is one id or a list of them.
+        while IFS= read -r line; do
+            [[ "$line" == *"<string>"*"</string>"* ]] || continue
+            owner="${line#*<string>}"
+            mole_ascii_lowercase owner "${owner%%</string>*}"
+            if [[ "$owner" != "$bundle_id" ]]; then
+                owned=false
+                break
+            fi
+            owned=true
+        done <<< "$owners"
+        [[ "$owned" == true ]] && printf '%s\n' "$plist"
+    done <<< "$mentions"
+    return 0
+}
+
 # Locate system-level application files
 find_app_system_files() {
     local bundle_id="$1"
@@ -3439,14 +3505,18 @@ find_app_system_files() {
         fi
     fi
 
-    # Helpers the app declares under a label unrelated to its bundle id or name.
-    # The sibling guard passes "unknown" while another copy survives, and that
-    # copy still needs its helper, so a demoted id skips this lookup too.
+    # Helpers the app declares, and launch jobs that name the app, under a label
+    # unrelated to its bundle id or name. The sibling guard passes "unknown"
+    # while another copy survives, and that copy still needs its helper, so a
+    # demoted id skips this lookup too.
     if mole_is_reverse_dns_bundle_id "$bundle_id"; then
         local declared_file
         while IFS= read -r declared_file; do
             [[ -n "$declared_file" ]] && system_files+=("$declared_file")
-        done < <(_mole_uninstall_declared_helper_files "$app_path")
+        done < <(
+            _mole_uninstall_declared_helper_files "$app_path"
+            _mole_uninstall_associated_launch_jobs "$bundle_id"
+        )
     fi
 
     # Some vendors name privileged helpers after the product rather than the
@@ -3734,6 +3804,8 @@ force_kill_app() {
     # A flat PlayCover bundle keeps its plist at the root; falling back to the
     # display name there could match a different app with the same name.
     [[ -n "$app_path" ]] && mole_is_playcover_app "$app_path" && info_plist="$app_path/Info.plist"
+    local wrapped_plist=""
+    wrapped_plist=$(mole_ios_wrapper_info_plist "$app_path") && info_plist="$wrapped_plist"
     if [[ -n "$app_path" && -e "$info_plist" ]]; then
         # Targeted key reads (see the CFBundleExecutable note above): defaults
         # read parses the entire plist for one value.
@@ -3759,10 +3831,12 @@ force_kill_app() {
     esac
     # A shared runtime name such as Electron matches every unrenamed Electron
     # app, so name-based probes and kills would reach apps the user did not
-    # select. Only Apple Events addressed by bundle id stay exact: quit the app
-    # if it runs, and report it as possibly running when it does not exit.
-    if mole_is_shared_runtime_executable "$match_pattern"; then
-        debug_log "force_kill_app: no name-based kill for shared runtime executable '$match_pattern'"
+    # select. iPhone and iPad apps share names too: a Flutter one ships its
+    # executable as Runner by default. Only Apple Events addressed by bundle id stay exact:
+    # quit the app if it runs, and report it as possibly running when it does
+    # not exit.
+    if [[ -n "$wrapped_plist" ]] || mole_is_shared_runtime_executable "$match_pattern"; then
+        debug_log "force_kill_app: no name-based kill for '$match_pattern', whose name can belong to another app"
         [[ "${MOLE_TEST_MODE:-0}" == "1" || "${MOLE_TEST_NO_AUTH:-0}" == "1" ]] && return 0
         command -v osascript > /dev/null 2>&1 || return 1
         mole_is_reverse_dns_bundle_id "$bundle_id" || return 1
@@ -3770,9 +3844,14 @@ force_kill_app() {
         while true; do
             shared_rc=0
             shared_state=$(run_with_timeout "$MOLE_TIMEOUT_SHORT_QUERY_SEC" \
-                osascript -e "application id \"$bundle_id\" is running" 2> /dev/null < /dev/null) || shared_rc=$?
+                osascript -e "application id \"$bundle_id\" is running" 2>&1 < /dev/null) || shared_rc=$?
             [[ $shared_rc -ge 128 ]] && return "$shared_rc"
+            # The answer is the last line; a system warning can precede it.
+            shared_state="${shared_state##*$'\n'}"
             [[ $shared_rc -eq 0 && "$shared_state" == "false" ]] && return 0
+            # The uninstall already unregistered the bundle, so a closed app no
+            # longer resolves (-1728). A running one still does.
+            [[ $shared_rc -ne 0 && "$shared_state" == *"(-1728)"* ]] && return 0
             [[ $shared_rc -eq 0 && "$shared_state" == "true" ]] || return 1
             [[ $shared_wait -gt 0 ]] || return 1
             if [[ $shared_wait -eq 20 ]]; then

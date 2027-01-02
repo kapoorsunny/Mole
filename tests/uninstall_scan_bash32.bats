@@ -806,7 +806,7 @@ EOF
 		/bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$SRC_PATH"
-[[ "$MOLE_UNINSTALL_META_CACHE_FILE" == */uninstall_app_metadata_v6 ]]
+[[ "$MOLE_UNINSTALL_META_CACHE_FILE" == */uninstall_app_metadata_v7 ]]
 EOF
 
 	[ "$status" -eq 0 ]
@@ -1414,14 +1414,27 @@ EOF
 		MOLE_PKG_RECEIPT_CACHE_FILE="$HOME/cache" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
-run_with_timeout() { shift; "$@"; }
+MO_TIMEOUT_BIN=gtimeout
+run_with_timeout() {
+    shift
+    # Multi-receipt calls must stay interruptible even with gtimeout installed.
+    if [[ $2 == --files && $# -gt 3 && -n "$MO_TIMEOUT_BIN" ]]; then return 1; fi
+    "$@"
+}
 pkgutil() {
     if [[ $1 == --pkgs ]]; then
         printf '%s\n' com.apple.ignore com.example.{1..9}
         return
     fi
-    [[ $1 == --files && $2 == com.example.[1-9] ]] || return 1
-    local n=${2##*.} attempt
+    while (( $# )); do
+        [[ $# -ge 2 && $1 == --files && $2 == com.example.[1-9] ]] || return 1
+        list_receipt "${2##*.}" || return 1
+        shift 2
+        (( $# == 0 )) || printf '\n\n'
+    done
+}
+list_receipt() {
+    local n=$1 attempt
     printf '%s\n' "$n" >> "$HOME/listed"
     if [[ $n == 1 ]]; then
         # Require overlap without asserting a machine-dependent speedup.
@@ -1447,7 +1460,7 @@ EOF
 }
 
 @test "a late receipt failure rejects all strict results and leaves no cache" {
-	mkdir -p "$HOME/usr-local/Shared.app"
+	mkdir -p "$HOME/usr-local/First.app" "$HOME/usr-local/Last.app"
 	sed -e "s|/usr/local/|$HOME/usr-local/|g" \
 		-e 's|MOLE_PKG_RECEIPTS_LOADED|MOLE_PKG_RECEIPTS_TEST_LOADED|g' \
 		"$PROJECT_ROOT/lib/core/pkg_receipts.sh" > "$HOME/pkg_receipts_test.sh"
@@ -1460,11 +1473,22 @@ source "$HOME/pkg_receipts_test.sh"
 run_with_timeout() { shift; "$@"; }
 pkgutil() {
     if [[ $1 == --pkgs ]]; then
-        printf '%s\n' com.example.{1..8}
+        printf '%s\n' com.example.{1..43}
         return
     fi
-    printf '%s\n' "${HOME#/}/usr-local/Shared.app/Contents/X"
-    [[ "$2" != com.example.7 ]] || return "$failure"
+    # Reader 3 has already returned one batch when it gets 35, 39 and 43.
+    # pkgutil can print both valid listings and fail the middle command.
+    local rc=0
+    while (( $# )); do
+        [[ $# -ge 2 && $1 == --files ]] || return 1
+        case "$2" in
+            com.example.3|com.example.35) printf '%s\n' "${HOME#/}/usr-local/First.app/Contents/X" ;;
+            com.example.39) rc=$failure ;;
+            com.example.43) printf '%s\n' "${HOME#/}/usr-local/Last.app/Contents/X" ;;
+        esac
+        shift 2
+    done
+    return "$rc"
 }
 for failure in 1 124 130; do
     rc=0
@@ -1476,14 +1500,16 @@ done
 rc=0
 pkg_receipt_nonstandard_app_paths > "$HOME/paths" || rc=$?
 [[ $rc == 130 && ! -s "$HOME/paths" && ! -e "$HOME/cache" ]] || exit 1
-# Inventory can still show the discovered app, but cannot certify the scan.
+# Inventory can still show both apps, but cannot certify the scan.
 failure=1
 pkg_receipt_nonstandard_app_paths
 [[ ! -e "$HOME/cache" ]] || exit 1
 EOF
 
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
-	[ "$output" = $'2\n124\n130\n'"$HOME/usr-local/Shared.app" ]
+	local expected
+	expected=$(printf '%s\n' 2 124 130 "$HOME/usr-local/First.app" "$HOME/usr-local/Last.app")
+	[ "$output" = "$expected" ]
 }
 
 @test "a receipt reader stops when its collector exits even if the owner is alive" {
@@ -1540,6 +1566,9 @@ EOF
 case "$1" in
     --pkgs) printf 'com.example.%s\n' {1..8} ;;
     --files)
+        # Interrupt after the first listing, while the second is pending.
+        printf 'opt/example/First.app/Contents/X\n'
+        [[ $3 == --files ]] || exit 1
         : > "$MARKER"
         sleep 1
         printf 'opt/example/Shared.app/Contents/X\n'
@@ -1786,11 +1815,18 @@ EOF
 	for i in {10..89}; do
 		mkdir -p "$HOME/usr-local/Many-$i.app"
 	done
-	cat > "$mock_bin/pkgutil" << MOCK
+	cat > "$mock_bin/pkgutil" << 'MOCK'
 #!/bin/bash
-case "\$1" in
+case "$1" in
     --pkgs) printf 'com.example.%s\n' {10..89} ;;
-    --files) printf '${HOME#/}/usr-local/Many-%s.app\n' "\${2##*.}" ;;
+    --files)
+        echo "$(( $# / 2 ))" >> "$HOME/batches"
+        while (( $# )); do
+            [[ $# -ge 2 && $1 == --files ]] || exit 1
+            printf '%s/usr-local/Many-%s.app\n' "${HOME#/}" "${2##*.}"
+            shift 2
+        done
+        ;;
 esac
 MOCK
 	chmod +x "$mock_bin/pkgutil"
@@ -1811,6 +1847,8 @@ EOF
 
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
 	[[ "$output" == 80 ]] || { echo "$output"; return 1; }
+	# Four readers take 20 receipts each, in two full batches and a tail.
+	awk '$1 == 8 { full++ } $1 == 4 { tails++ } END { exit !(NR == 12 && full == 8 && tails == 4) }' "$HOME/batches"
 }
 
 @test "a receipt app missing during the scan returns to the cached complete answer" {
@@ -2511,4 +2549,182 @@ EOF
 	[[ "$output" == *"|$apps_root/ColdA.app|ColdA|com.example.ColdA|"* ]] || { echo "$output"; return 1; }
 	[[ "$output" == *"|$apps_root/ColdB.app|ColdB|com.example.ColdB|"* ]] || { echo "$output"; return 1; }
 	[[ "$output" == *"|$apps_root/ColdC.app|ColdC|com.example.ColdC|"* ]] || { echo "$output"; return 1; }
+}
+
+@test "metadata refresh probes contained iOS-on-Mac WrappedBundle and Wrapper app activity dates" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	cat > "$HOME/refresh-wrapped.sh" << 'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+trap - EXIT INT TERM
+disown() { :; }
+get_path_size_kb() { printf '128\n'; }
+
+apps_root="$HOME/Applications"
+null_outer="$apps_root/NullOuter.app"
+older_outer="$apps_root/OlderOuter.app"
+newer_outer="$apps_root/NewerOuter.app"
+plain_wrapper="$apps_root/PlainWrapper.app"
+
+mkdir -p \
+	"$null_outer/Wrapper/InnerNull.app" \
+	"$older_outer/Wrapper/InnerNewer.app" \
+	"$newer_outer/Wrapper/InnerOlder.app" \
+	"$plain_wrapper/Wrapper/InnerPlain.app"
+ln -s "Wrapper/InnerNull.app" "$null_outer/WrappedBundle"
+ln -s "Wrapper/InnerNewer.app" "$older_outer/WrappedBundle"
+ln -s "Wrapper/InnerOlder.app" "$newer_outer/WrappedBundle"
+printf '<plist><dict><key>CFBundleIdentifier</key><string>com.example.plain</string></dict></plist>\n' \
+	> "$plain_wrapper/Wrapper/InnerPlain.app/Info.plist"
+
+epoch_mid=$("$_DATE_CMD" -j -f "%Y-%m-%d %H:%M:%S %z" "2026-06-15 12:00:00 +0000" "+%s")
+epoch_new=$("$_DATE_CMD" -j -f "%Y-%m-%d %H:%M:%S %z" "2026-12-20 08:30:00 +0000" "+%s")
+
+mkdir -p "$HOME/bin"
+cat > "$HOME/bin/mdls" << SHIM
+#!/bin/bash
+target="\${4:-}"
+case "\$target" in
+	"$null_outer") printf '(null)\n' ;;
+	"$null_outer/Wrapper/InnerNull.app") printf '2026-12-20 08:30:00 +0000\n' ;;
+	"$older_outer") printf '2025-02-01 00:00:00 +0000\n' ;;
+	"$older_outer/Wrapper/InnerNewer.app") printf '2026-12-20 08:30:00 +0000\n' ;;
+	"$newer_outer") printf '2026-12-20 08:30:00 +0000\n' ;;
+	"$newer_outer/Wrapper/InnerOlder.app") printf '2025-02-01 00:00:00 +0000\n' ;;
+	"$plain_wrapper") printf '(null)\n' ;;
+	"$plain_wrapper/Wrapper/InnerPlain.app") printf '2026-06-15 12:00:00 +0000\n' ;;
+	*) printf '(null)\n' ;;
+esac
+SHIM
+chmod +x "$HOME/bin/mdls"
+export PATH="$HOME/bin:$PATH"
+
+refresh_input="$HOME/refresh.in"
+for app in "$null_outer" "$older_outer" "$newer_outer" "$plain_wrapper"; do
+	printf '%s|1000|%s|%s|%s\n' "$app" "com.example.test" "${app##*/}" "$MOLE_UNINSTALL_LANGUAGE_SIGNATURE" >> "$refresh_input"
+done
+
+start_uninstall_metadata_refresh "$refresh_input"
+wait "$!"
+
+grep -qF "${null_outer}|1000|128|${epoch_new}|" "$MOLE_UNINSTALL_META_CACHE_FILE" || {
+	echo "null_outer missing inner epoch $epoch_new"
+	cat "$MOLE_UNINSTALL_META_CACHE_FILE"
+	exit 1
+}
+grep -qF "${older_outer}|1000|128|${epoch_new}|" "$MOLE_UNINSTALL_META_CACHE_FILE" || {
+	echo "older_outer did not pick newer inner epoch $epoch_new"
+	cat "$MOLE_UNINSTALL_META_CACHE_FILE"
+	exit 1
+}
+grep -qF "${newer_outer}|1000|128|${epoch_new}|" "$MOLE_UNINSTALL_META_CACHE_FILE" || {
+	echo "newer_outer regressed older inner epoch over $epoch_new"
+	cat "$MOLE_UNINSTALL_META_CACHE_FILE"
+	exit 1
+}
+grep -qF "${plain_wrapper}|1000|128|${epoch_mid}|" "$MOLE_UNINSTALL_META_CACHE_FILE" || {
+	echo "plain_wrapper missing Wrapper app epoch $epoch_mid"
+	cat "$MOLE_UNINSTALL_META_CACHE_FILE"
+	exit 1
+}
+printf 'wrapped-activity-epochs-ok\n'
+EOF
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SRC_PATH="$src" MOLE_TEST_NO_AUTH=1 \
+		MOLE_UNINSTALL_REFRESH_MDLS_TIMEOUT_SEC=3 \
+		/bin/bash --noprofile --norc "$HOME/refresh-wrapped.sh"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"wrapped-activity-epochs-ok"* ]] || { echo "$output"; return 1; }
+}
+
+@test "metadata refresh refuses escaping WrappedBundle and Wrapper symlinks" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	cat > "$HOME/refresh-escape.sh" << 'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+trap - EXIT INT TERM
+disown() { :; }
+get_path_size_kb() { printf '64\n'; }
+
+outside_app="$HOME/Outside.app"
+outside_wrapper_dir="$HOME/OutsideWrapper"
+mkdir -p "$outside_app" "$outside_wrapper_dir/Stolen.app"
+
+apps_root="$HOME/Applications"
+rel_escape="$apps_root/RelEscape.app"
+abs_escape="$apps_root/AbsEscape.app"
+two_hop_escape="$apps_root/TwoHopEscape.app"
+wrapper_dir_link="$apps_root/WrapperDirLink.app"
+inner_link_escape="$apps_root/InnerLinkEscape.app"
+subfolder_escape="$apps_root/SubfolderEscape.app"
+
+mkdir -p \
+	"$rel_escape/Wrapper" \
+	"$abs_escape/Wrapper" \
+	"$two_hop_escape/Wrapper" \
+	"$wrapper_dir_link" \
+	"$inner_link_escape/Wrapper" \
+	"$subfolder_escape/Wrapper" \
+	"$subfolder_escape/Contents/Helpers/Helper.app"
+
+ln -s "../../Outside.app" "$rel_escape/WrappedBundle"
+ln -s "$outside_app" "$abs_escape/WrappedBundle"
+ln -s "$outside_app" "$two_hop_escape/Wrapper/Hop.app"
+ln -s "Wrapper/Hop.app" "$two_hop_escape/WrappedBundle"
+ln -s "$outside_wrapper_dir" "$wrapper_dir_link/Wrapper"
+ln -s "Wrapper/Stolen.app" "$wrapper_dir_link/WrappedBundle"
+ln -s "$outside_app" "$inner_link_escape/Wrapper/Linked.app"
+ln -s "Contents/Helpers/Helper.app" "$subfolder_escape/WrappedBundle"
+
+mdls_log="$HOME/mdls.log"
+: > "$mdls_log"
+mkdir -p "$HOME/bin"
+cat > "$HOME/bin/mdls" << SHIM
+#!/bin/bash
+target="\${4:-}"
+printf '%s\n' "\$target" >> "$mdls_log"
+case "\$target" in
+	*"/Outside.app" | *"/Stolen.app" | *"/Helper.app" | *"/Hop.app" | *"/Linked.app")
+		printf '2026-12-25 10:00:00 +0000\n'
+		;;
+	*)
+		printf '(null)\n'
+		;;
+esac
+SHIM
+chmod +x "$HOME/bin/mdls"
+export PATH="$HOME/bin:$PATH"
+
+refresh_input="$HOME/refresh-escape.in"
+for app in "$rel_escape" "$abs_escape" "$two_hop_escape" "$wrapper_dir_link" "$inner_link_escape" "$subfolder_escape"; do
+	printf '%s|1000|%s|%s|%s\n' "$app" "com.example.escape" "${app##*/}" "$MOLE_UNINSTALL_LANGUAGE_SIGNATURE" >> "$refresh_input"
+done
+
+start_uninstall_metadata_refresh "$refresh_input"
+wait "$!"
+
+while IFS='|' read -r cached_path _ _ cached_epoch _; do
+	[[ "$cached_epoch" == "0" ]] || {
+		echo "escaped symlink borrowed epoch for $cached_path: $cached_epoch"
+		cat "$MOLE_UNINSTALL_META_CACHE_FILE"
+		exit 1
+	}
+done < "$MOLE_UNINSTALL_META_CACHE_FILE"
+
+if grep -E '/Outside\.app|/Stolen\.app|/Helper\.app|/Hop\.app|/Linked\.app' "$mdls_log"; then
+	echo "mdls probed an escaping symlink target"
+	exit 1
+fi
+printf 'wrapped-escape-refused\n'
+EOF
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SRC_PATH="$src" MOLE_TEST_NO_AUTH=1 \
+		MOLE_UNINSTALL_REFRESH_MDLS_TIMEOUT_SEC=3 \
+		/bin/bash --noprofile --norc "$HOME/refresh-escape.sh"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"wrapped-escape-refused"* ]] || { echo "$output"; return 1; }
 }
